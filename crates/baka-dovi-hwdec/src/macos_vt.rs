@@ -343,7 +343,7 @@ impl MacosVtHevcDecoder {
             );
             CFDictionarySetValue(
                 dict,
-                kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as *const c_void,
+                kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
                 kCFBooleanTrue,
             );
             dict
@@ -367,11 +367,7 @@ impl MacosVtHevcDecoder {
                 K_CF_NUMBER_SINT32_TYPE,
                 (&pix_fmt as *const i32) as *const c_void,
             );
-            CFDictionarySetValue(
-                dict,
-                kCVPixelBufferPixelFormatTypeKey as *const c_void,
-                num as *const c_void,
-            );
+            CFDictionarySetValue(dict, kCVPixelBufferPixelFormatTypeKey, num);
             let empty_io = CFDictionaryCreateMutable(
                 kCFAllocatorDefault,
                 0,
@@ -380,7 +376,7 @@ impl MacosVtHevcDecoder {
             );
             CFDictionarySetValue(
                 dict,
-                kCVPixelBufferIOSurfacePropertiesKey as *const c_void,
+                kCVPixelBufferIOSurfacePropertiesKey,
                 empty_io as *const c_void,
             );
             CFRelease(num);
