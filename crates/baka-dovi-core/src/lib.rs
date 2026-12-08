@@ -21,7 +21,7 @@ pub use color::{
     pq_eotf, pq_oetf, pq12_to_nits,
 };
 pub use config::DoviConfigRecord;
-pub use gpu::{DOVI_RENDER_WGSL, DoviGpuUniforms};
+pub use gpu::{DOVI_RENDER_WGSL, DOVI_UNIFORM_BYTES, DOVI_UNIFORM_FLOATS, DoviGpuUniforms};
 pub use nalu::{
     HEVC_NAL_UNSPEC62, HEVC_NAL_UNSPEC63, extract_rpu_nalus_from_annexb,
     extract_rpu_nalus_from_hvcc_sample,
@@ -59,12 +59,13 @@ impl std::error::Error for DoviError {}
 
 pub type Result<T> = std::result::Result<T, DoviError>;
 
-/// Stateful Dolby Vision frame processor supporting `use_prev_vdr_rpu_flag` caching.
+/// Stateful Dolby Vision frame processor supporting `use_prev_vdr_rpu_flag` caching,
+/// reusable RBSP scratch buffers, and automatic deduplication of unchanged reshaping curves.
 #[derive(Debug, Default, Clone)]
 pub struct DoviPipeline {
-    last_mapping: Option<RpuDataMapping>,
     last_reshaper: Option<Reshaper>,
     last_color: Option<ColorParams>,
+    rbsp_scratch: Vec<u8>,
 }
 
 impl DoviPipeline {
@@ -74,18 +75,20 @@ impl DoviPipeline {
 
     /// Clear cached RPU history (call on seek or stream switch).
     pub fn reset(&mut self) {
-        self.last_mapping = None;
         self.last_reshaper = None;
         self.last_color = None;
+        self.rbsp_scratch.clear();
     }
 
     /// Ingest a raw `NAL_UNSPEC62` Dolby Vision RPU packet and update active frame state.
     pub fn push_rpu_nalu(&mut self, raw: &[u8]) -> Result<DoviRpu> {
-        let rpu = DoviRpu::parse_unspec62_nalu(raw)?;
+        let rpu = DoviRpu::parse_unspec62_nalu_with_scratch(raw, &mut self.rbsp_scratch)?;
         if let Some(mapping) = rpu.mapping.clone() {
-            let reshaper = Reshaper::from_mapping(mapping.clone());
-            self.last_mapping = Some(mapping);
-            self.last_reshaper = Some(reshaper);
+            if let Some(ref mut reshaper) = self.last_reshaper {
+                reshaper.update_mapping(mapping);
+            } else {
+                self.last_reshaper = Some(Reshaper::from_mapping(mapping));
+            }
         }
         if let Some(ref dm) = rpu.dm_data {
             self.last_color = Some(ColorParams::from_dm(dm));

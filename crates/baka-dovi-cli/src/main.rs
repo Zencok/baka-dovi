@@ -25,7 +25,8 @@ fn usage() {
          \x20 baka-dovi render <in.mp4> <out.png> [n] [sdr|hdr10|raw]\n\
          \x20                                             Hardware-decode HEVC P010 + GPU render frame #n to PNG\n\
          \x20 baka-dovi shader-dump [output.wgsl]         Emit production wgpu WGSL Dolby Vision shader\n\
-         \x20 baka-dovi bench <input.mp4> [iterations]    Benchmark RPU parsing + GPU uniform packing",
+         \x20 baka-dovi bench <input.mp4> [iterations]    Benchmark CPU RPU parsing + GPU uniform packing\n\
+         \x20 baka-dovi bench-gpu <input.mp4> [iters]     Benchmark HW HEVC P010 decode + live wgpu GPU render",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -66,6 +67,12 @@ fn main() {
             args.get(3)
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(50),
+        ),
+        "bench-gpu" => cmd_bench_gpu(
+            args.get(2).map(String::as_str),
+            args.get(3)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(200),
         ),
         "-h" | "--help" | "help" => {
             usage();
@@ -545,6 +552,138 @@ fn cmd_render(
     println!(
         "Saved PNG:        {out_path} ({} bytes, mode={mode_str})",
         png_bytes.len()
+    );
+    Ok(())
+}
+
+fn cmd_bench_gpu(input: Option<&str>, gpu_iters: usize) -> Result<(), String> {
+    let path = input.ok_or("missing <input.mp4>")?;
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))?;
+    let track = DoviTrack::parse(&bytes).map_err(|e| e.to_string())?;
+    let resident = track.resident_sample_count(&bytes);
+    if resident == 0 {
+        return Err("MP4 contains no resident video samples".into());
+    }
+
+    let full_range = track
+        .dovi_config
+        .map(|c| c.dv_profile == 5)
+        .unwrap_or(false);
+    let mut decoder = open_native_hevc_decoder(HevcDecoderConfig {
+        width: u32::from(track.width),
+        height: u32::from(track.height),
+        hvcc: track.hvcc_bytes.clone(),
+        nal_length_size: track.nal_length_size as u8,
+        full_range,
+    })
+    .map_err(|e| e.to_string())?;
+
+    let mut pipeline = DoviPipeline::new();
+    let mut last_uniforms = None;
+    let target = OutputTarget::SdrBt709 { peak_nits: 203.0 };
+
+    // 1. Measure real OS hardware HEVC 10-bit P010 decode across all resident samples
+    let t_dec = Instant::now();
+    let mut decoded_frames = Vec::with_capacity(resident);
+    for sample in track.samples.iter().take(resident) {
+        if let Some(raw_rpu) = track.extract_sample_rpus(&bytes, sample).first() {
+            let _ = pipeline.push_rpu_nalu(raw_rpu).map_err(|e| e.to_string())?;
+            last_uniforms = pipeline.build_gpu_uniforms(target);
+        }
+        if let Some(sample_bytes) = track.sample_bytes(&bytes, sample) {
+            let mut frames = decoder
+                .push_access_unit(sample_bytes, sample.pts as i64)
+                .map_err(|e| e.to_string())?;
+            decoded_frames.append(&mut frames);
+        }
+    }
+    let mut flushed = decoder.flush().map_err(|e| e.to_string())?;
+    decoded_frames.append(&mut flushed);
+    let dec_secs = t_dec.elapsed().as_secs_f64();
+    let dec_fps = decoded_frames.len() as f64 / dec_secs.max(1e-9);
+    let dec_ms = (dec_secs * 1000.0) / decoded_frames.len().max(1) as f64;
+
+    let sample_frame = decoded_frames
+        .last()
+        .ok_or("hardware decoder produced 0 frames")?;
+    let uniforms = last_uniforms.ok_or("no Dolby Vision RPU parsed")?;
+
+    // 2. Measure real wgpu GPU render throughput (zero-copy P010 upload + WGSL pass)
+    let mut renderer = DoviGpuRenderer::new_headless(wgpu::TextureFormat::Rgba8Unorm)
+        .map_err(|e| e.to_string())?;
+    let view = P010FrameView {
+        width: sample_frame.width,
+        height: sample_frame.height,
+        y_plane: &sample_frame.y_plane,
+        y_stride_px: sample_frame.y_stride_px,
+        uv_plane: &sample_frame.uv_plane,
+        uv_stride_px: sample_frame.uv_stride_px,
+    };
+
+    // Warmup 5 frames
+    for _ in 0..5 {
+        renderer
+            .render_offscreen(&view, &uniforms)
+            .map_err(|e| e.to_string())?;
+    }
+    renderer.wait_idle();
+
+    let t_gpu = Instant::now();
+    for _ in 0..gpu_iters {
+        renderer
+            .render_offscreen(&view, &uniforms)
+            .map_err(|e| e.to_string())?;
+    }
+    renderer.wait_idle();
+    let gpu_secs = t_gpu.elapsed().as_secs_f64();
+    let gpu_fps = gpu_iters as f64 / gpu_secs.max(1e-9);
+    let gpu_ms = (gpu_secs * 1000.0) / gpu_iters.max(1) as f64;
+
+    // 3. Measure steady-state GPU render + CPU RGBA8 readback (reused staging buffer)
+    let rb_iters = gpu_iters.clamp(5, 30);
+    let mut rgba_buf = Vec::new();
+    renderer
+        .render_to_rgba8_into(&view, &uniforms, &mut rgba_buf)
+        .map_err(|e| e.to_string())?;
+    let t_rb = Instant::now();
+    for _ in 0..rb_iters {
+        renderer
+            .render_to_rgba8_into(&view, &uniforms, &mut rgba_buf)
+            .map_err(|e| e.to_string())?;
+    }
+    let rb_secs = t_rb.elapsed().as_secs_f64();
+    let rb_fps = rb_iters as f64 / rb_secs.max(1e-9);
+    let rb_ms = (rb_secs * 1000.0) / rb_iters as f64;
+
+    let gpu_info = renderer.adapter_info();
+    println!(
+        "HW HEVC Decode:   {} -> {} frames ({}x{} 10-bit P010) in {:.1} ms -> {:.2} ms/frame ({:.1} fps)",
+        decoder.backend_name(),
+        decoded_frames.len(),
+        sample_frame.width,
+        sample_frame.height,
+        dec_secs * 1000.0,
+        dec_ms,
+        dec_fps
+    );
+    println!(
+        "GPU Render Only:  {} ({}, native_p010={}) -> {} frames in {:.1} ms -> {:.3} ms/frame ({:.1} fps)",
+        gpu_info.name,
+        gpu_info.backend,
+        gpu_info.native_p010_unorm,
+        gpu_iters,
+        gpu_secs * 1000.0,
+        gpu_ms,
+        gpu_fps
+    );
+    println!(
+        "GPU + Readback:   {} frames ({}x{} RGBA8) in {:.1} ms -> {:.2} ms/frame ({:.1} fps)",
+        rb_iters,
+        sample_frame.width,
+        sample_frame.height,
+        rb_secs * 1000.0,
+        rb_ms,
+        rb_fps
     );
     Ok(())
 }

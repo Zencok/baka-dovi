@@ -98,6 +98,15 @@ pub struct DoviGpuRenderer {
     tex_y: Option<wgpu::Texture>,
     tex_uv: Option<wgpu::Texture>,
     bind_group: Option<wgpu::BindGroup>,
+    // Cached offscreen render target & readback staging buffer (zero per-frame GPU allocation)
+    offscreen_size: (u32, u32),
+    offscreen_tex: Option<wgpu::Texture>,
+    offscreen_view: Option<wgpu::TextureView>,
+    readback_buf: Option<wgpu::Buffer>,
+    readback_padded_row: u32,
+    // Reusable scratch buffers for non-native R16Float fallback only
+    fallback_y_bytes: Vec<u8>,
+    fallback_uv_bytes: Vec<u8>,
 }
 
 impl DoviGpuRenderer {
@@ -290,6 +299,13 @@ impl DoviGpuRenderer {
             tex_y: None,
             tex_uv: None,
             bind_group: None,
+            offscreen_size: (0, 0),
+            offscreen_tex: None,
+            offscreen_view: None,
+            readback_buf: None,
+            readback_padded_row: 0,
+            fallback_y_bytes: Vec::new(),
+            fallback_uv_bytes: Vec::new(),
         }
     }
 
@@ -323,13 +339,47 @@ impl DoviGpuRenderer {
         Ok(())
     }
 
-    /// Execute the full Dolby Vision WGSL pipeline on the GPU and read back tightly-packed
-    /// `RGBA8` pixels (`width * height * 4` bytes).
-    pub fn render_to_rgba8(
+    /// Execute the full Dolby Vision WGSL pipeline on the GPU into cached offscreen VRAM
+    /// without CPU readback (measures steady-state swapchain GPU render throughput).
+    pub fn render_offscreen(
         &mut self,
         frame: &P010FrameView<'_>,
         uniforms: &DoviGpuUniforms,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<()> {
+        if frame.width == 0
+            || frame.height == 0
+            || !frame.width.is_multiple_of(2)
+            || !frame.height.is_multiple_of(2)
+        {
+            return Err(GpuError::InvalidDimensions(frame.width, frame.height));
+        }
+        self.ensure_offscreen_resources(frame.width, frame.height);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("baka-dovi-offscreen-encoder"),
+            });
+        self.upload_inputs(frame, uniforms)?;
+        let target_view = self.offscreen_view.as_ref().expect("offscreen view ready");
+        self.encode_render_pass(target_view, &mut encoder);
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Block until all submitted GPU work has completed.
+    pub fn wait_idle(&self) {
+        self.device.poll(wgpu::Maintain::Wait);
+    }
+
+    /// Execute the full Dolby Vision WGSL pipeline on the GPU and read back tightly-packed
+    /// `RGBA8` pixels into `out` (`width * height * 4` bytes), reusing cached GPU textures
+    /// and staging buffers with zero per-frame VRAM allocations.
+    pub fn render_to_rgba8_into(
+        &mut self,
+        frame: &P010FrameView<'_>,
+        uniforms: &DoviGpuUniforms,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         if frame.width == 0
             || frame.height == 0
             || !frame.width.is_multiple_of(2)
@@ -338,49 +388,30 @@ impl DoviGpuRenderer {
             return Err(GpuError::InvalidDimensions(frame.width, frame.height));
         }
 
-        let target_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("baka-dovi-offscreen-target"),
-            size: wgpu::Extent3d {
-                width: frame.width,
-                height: frame.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.target_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.ensure_offscreen_resources(frame.width, frame.height);
+        self.upload_inputs(frame, uniforms)?;
 
+        let target_tex = self.offscreen_tex.as_ref().expect("offscreen tex ready");
+        let target_view = self.offscreen_view.as_ref().expect("offscreen view ready");
+        let readback_buf = self.readback_buf.as_ref().expect("readback buf ready");
+        let padded_bytes_per_row = self.readback_padded_row;
         let unpadded_bytes_per_row = frame.width * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-        let readback_size = u64::from(padded_bytes_per_row) * u64::from(frame.height);
-
-        let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("baka-dovi-readback"),
-            size: readback_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("baka-dovi-offscreen-encoder"),
             });
-        self.upload_and_encode(frame, uniforms, &target_view, &mut encoder)?;
+        self.encode_render_pass(target_view, &mut encoder);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &target_tex,
+                texture: target_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &readback_buf,
+                buffer: readback_buf,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_bytes_per_row),
@@ -406,25 +437,82 @@ impl DoviGpuRenderer {
             .map_err(|e| GpuError::ReadbackFailed(e.to_string()))?;
 
         let mapped = slice.get_mapped_range();
-        let mut out = Vec::with_capacity((frame.width * frame.height * 4) as usize);
+        let total_bytes = (frame.width * frame.height * 4) as usize;
+        out.clear();
+        out.reserve(total_bytes);
         let is_bgra = matches!(
             self.target_format,
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
         );
-        for row in 0..frame.height as usize {
-            let start = row * padded_bytes_per_row as usize;
-            let row_slice = &mapped[start..start + unpadded_bytes_per_row as usize];
-            if is_bgra {
-                for px in row_slice.as_chunks::<4>().0 {
-                    out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        if !is_bgra && padded_bytes_per_row == unpadded_bytes_per_row {
+            out.extend_from_slice(&mapped[..total_bytes]);
+        } else {
+            for row in 0..frame.height as usize {
+                let start = row * padded_bytes_per_row as usize;
+                let row_slice = &mapped[start..start + unpadded_bytes_per_row as usize];
+                if is_bgra {
+                    for px in row_slice.as_chunks::<4>().0 {
+                        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                    }
+                } else {
+                    out.extend_from_slice(row_slice);
                 }
-            } else {
-                out.extend_from_slice(row_slice);
             }
         }
         drop(mapped);
         readback_buf.unmap();
+        Ok(())
+    }
+
+    /// Execute the full Dolby Vision WGSL pipeline on the GPU and read back tightly-packed
+    /// `RGBA8` pixels (`width * height * 4` bytes).
+    pub fn render_to_rgba8(
+        &mut self,
+        frame: &P010FrameView<'_>,
+        uniforms: &DoviGpuUniforms,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity((frame.width * frame.height * 4) as usize);
+        self.render_to_rgba8_into(frame, uniforms, &mut out)?;
         Ok(out)
+    }
+
+    fn ensure_offscreen_resources(&mut self, width: u32, height: u32) {
+        if self.offscreen_size == (width, height) && self.offscreen_tex.is_some() {
+            return;
+        }
+        let target_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("baka-dovi-offscreen-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let unpadded_bytes_per_row = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+        let readback_size = u64::from(padded_bytes_per_row) * u64::from(height);
+
+        let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("baka-dovi-readback"),
+            size: readback_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        self.offscreen_size = (width, height);
+        self.offscreen_tex = Some(target_tex);
+        self.offscreen_view = Some(target_view);
+        self.readback_buf = Some(readback_buf);
+        self.readback_padded_row = padded_bytes_per_row;
     }
 
     fn upload_and_encode(
@@ -433,6 +521,16 @@ impl DoviGpuRenderer {
         uniforms: &DoviGpuUniforms,
         target_view: &wgpu::TextureView,
         encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<()> {
+        self.upload_inputs(frame, uniforms)?;
+        self.encode_render_pass(target_view, encoder);
+        Ok(())
+    }
+
+    fn upload_inputs(
+        &mut self,
+        frame: &P010FrameView<'_>,
+        uniforms: &DoviGpuUniforms,
     ) -> Result<()> {
         if frame.width == 0
             || frame.height == 0
@@ -458,32 +556,90 @@ impl DoviGpuRenderer {
             ));
         }
 
-        let uniform_bytes = uniforms.to_le_bytes();
+        // Zero-copy uniform upload directly from inline `[f32; 872]`
+        #[cfg(target_endian = "little")]
+        let uniform_bytes: &[u8] = bytemuck::cast_slice(&uniforms.floats);
+        #[cfg(not(target_endian = "little"))]
+        let uniform_arr = uniforms.to_le_bytes_array();
+        #[cfg(not(target_endian = "little"))]
+        let uniform_bytes: &[u8] = &uniform_arr;
+
         if uniform_bytes.len() as u64 != DOVI_UNIFORM_BYTES {
             return Err(GpuError::InvalidUniformLength(uniform_bytes.len()));
         }
         self.queue
-            .write_buffer(&self.uniform_buffer, 0, &uniform_bytes);
+            .write_buffer(&self.uniform_buffer, 0, uniform_bytes);
 
         self.ensure_source_textures(frame.width, frame.height);
 
-        let y_bytes = pack_plane_bytes(
+        let tex_y = self.tex_y.as_ref().expect("Y texture initialized");
+        let tex_uv = self.tex_uv.as_ref().expect("UV texture initialized");
+
+        #[cfg(target_endian = "little")]
+        if self.summary.native_p010_unorm {
+            // Fast path: ZERO-COPY strided P010 texture upload via bytemuck
+            let y_slice = &frame.y_plane[..frame.y_stride_px * frame.height as usize];
+            let uv_slice = &frame.uv_plane[..frame.uv_stride_px * uv_h as usize];
+
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex_y,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(y_slice),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((frame.y_stride_px * 2) as u32),
+                    rows_per_image: Some(frame.height),
+                },
+                wgpu::Extent3d {
+                    width: frame.width,
+                    height: frame.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex_uv,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(uv_slice),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((frame.uv_stride_px * 2) as u32),
+                    rows_per_image: Some(uv_h),
+                },
+                wgpu::Extent3d {
+                    width: uv_w,
+                    height: uv_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            return Ok(());
+        }
+
+        // Software/big-endian fallback: reuse scratch Vec<u8> buffers (zero steady-state alloc)
+        pack_plane_bytes_into(
             frame.y_plane,
             frame.width as usize,
             frame.height as usize,
             frame.y_stride_px,
             self.summary.native_p010_unorm,
+            &mut self.fallback_y_bytes,
         );
-        let uv_bytes = pack_plane_bytes(
+        pack_plane_bytes_into(
             frame.uv_plane,
-            frame.width as usize, // uv_w * 2 u16 values per row
+            frame.width as usize,
             uv_h as usize,
             frame.uv_stride_px,
             self.summary.native_p010_unorm,
+            &mut self.fallback_uv_bytes,
         );
-
-        let tex_y = self.tex_y.as_ref().expect("Y texture initialized");
-        let tex_uv = self.tex_uv.as_ref().expect("UV texture initialized");
 
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -492,7 +648,7 @@ impl DoviGpuRenderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &y_bytes,
+            &self.fallback_y_bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(frame.width * 2),
@@ -512,7 +668,7 @@ impl DoviGpuRenderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &uv_bytes,
+            &self.fallback_uv_bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(uv_w * 4),
@@ -524,7 +680,14 @@ impl DoviGpuRenderer {
                 depth_or_array_layers: 1,
             },
         );
+        Ok(())
+    }
 
+    fn encode_render_pass(
+        &self,
+        target_view: &wgpu::TextureView,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
         let bind_group = self.bind_group.as_ref().expect("bind group initialized");
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("baka-dovi-pass"),
@@ -543,7 +706,6 @@ impl DoviGpuRenderer {
         rpass.set_pipeline(&self.pipeline);
         rpass.set_bind_group(0, bind_group, &[]);
         rpass.draw(0..3, 0..1);
-        Ok(())
     }
 
     fn ensure_source_textures(&mut self, width: u32, height: u32) {
@@ -625,14 +787,16 @@ impl DoviGpuRenderer {
     }
 }
 
-fn pack_plane_bytes(
+fn pack_plane_bytes_into(
     src: &[u16],
     row_elems: usize,
     rows: usize,
     stride_elems: usize,
     native_unorm: bool,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(row_elems * rows * 2);
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve(row_elems * rows * 2);
     for r in 0..rows {
         let row = &src[r * stride_elems..r * stride_elems + row_elems];
         if native_unorm {
@@ -646,7 +810,6 @@ fn pack_plane_bytes(
             }
         }
     }
-    out
 }
 
 /// Pure-Rust IEEE-754 binary32 -> binary16 encoder for `R16Float`/`Rg16Float` fallback.

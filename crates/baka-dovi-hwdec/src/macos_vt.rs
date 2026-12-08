@@ -215,19 +215,57 @@ extern "C" fn vt_output_callback(
         let uv_stride_bytes = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 
         if !y_ptr.is_null() && !uv_ptr.is_null() && width >= 2 && height >= 2 {
-            let mut y_plane = Vec::with_capacity(width * height);
-            for r in 0..height {
-                let row = std::slice::from_raw_parts(y_ptr.add(r * y_stride_bytes), width * 2);
-                for pair in row.as_chunks::<2>().0 {
-                    y_plane.push(u16::from_le_bytes(*pair));
+            let uv_h = height / 2;
+            let row_bytes = width * 2;
+            let mut y_plane = vec![0u16; width * height];
+            let mut uv_plane = vec![0u16; width * uv_h];
+            #[cfg(target_endian = "little")]
+            {
+                if y_stride_bytes == row_bytes {
+                    ptr::copy_nonoverlapping(
+                        y_ptr,
+                        y_plane.as_mut_ptr() as *mut u8,
+                        width * height * 2,
+                    );
+                } else {
+                    for r in 0..height {
+                        ptr::copy_nonoverlapping(
+                            y_ptr.add(r * y_stride_bytes),
+                            y_plane.as_mut_ptr().add(r * width) as *mut u8,
+                            row_bytes,
+                        );
+                    }
+                }
+                if uv_stride_bytes == row_bytes {
+                    ptr::copy_nonoverlapping(
+                        uv_ptr,
+                        uv_plane.as_mut_ptr() as *mut u8,
+                        width * uv_h * 2,
+                    );
+                } else {
+                    for r in 0..uv_h {
+                        ptr::copy_nonoverlapping(
+                            uv_ptr.add(r * uv_stride_bytes),
+                            uv_plane.as_mut_ptr().add(r * width) as *mut u8,
+                            row_bytes,
+                        );
+                    }
                 }
             }
-            let uv_h = height / 2;
-            let mut uv_plane = Vec::with_capacity(width * uv_h);
-            for r in 0..uv_h {
-                let row = std::slice::from_raw_parts(uv_ptr.add(r * uv_stride_bytes), width * 2);
-                for pair in row.as_chunks::<2>().0 {
-                    uv_plane.push(u16::from_le_bytes(*pair));
+            #[cfg(not(target_endian = "little"))]
+            {
+                for r in 0..height {
+                    let row = std::slice::from_raw_parts(y_ptr.add(r * y_stride_bytes), row_bytes);
+                    for (c, pair) in row.as_chunks::<2>().0.iter().enumerate() {
+                        y_plane[r * width + c] = u16::from_le_bytes(*pair);
+                    }
+                }
+                for r in 0..uv_h {
+                    let row =
+                        std::slice::from_raw_parts(uv_ptr.add(r * uv_stride_bytes), row_bytes);
+                    for (c, pair) in row.as_chunks::<2>().0.iter().enumerate() {
+                        uv_plane[r * width + c] = u16::from_le_bytes(*pair);
+                    }
                 }
             }
             state.frames.push(P010Frame {

@@ -7,7 +7,7 @@ pub mod nlq;
 
 use crate::{
     DoviError, Result,
-    bitreader::{BitReader, unescape_rbsp},
+    bitreader::{BitReader, unescape_rbsp_into},
     crc32::crc32_mpeg2,
 };
 pub use dm::{
@@ -41,8 +41,14 @@ impl DoviRpu {
     /// - Full NAL including leading `0x7c 0x01 0x19`, OR
     /// - Annex-B prefixed (`00 00 01 7c 01 19` / `00 00 00 01 7c 01 19`).
     pub fn parse_unspec62_nalu(raw: &[u8]) -> Result<Self> {
+        let mut scratch = Vec::with_capacity(raw.len());
+        Self::parse_unspec62_nalu_with_scratch(raw, &mut scratch)
+    }
+
+    /// Parse a Dolby Vision RPU reusing a caller-provided RBSP scratch buffer (zero RBSP heap allocation).
+    pub fn parse_unspec62_nalu_with_scratch(raw: &[u8], rbsp: &mut Vec<u8>) -> Result<Self> {
         let trimmed = strip_hevc_prefix(raw)?;
-        let rbsp = unescape_rbsp(trimmed);
+        unescape_rbsp_into(trimmed, rbsp);
         if rbsp.len() < 7 {
             return Err(DoviError::UnexpectedEof);
         }

@@ -48,7 +48,10 @@ baka-dovi render input.mp4 frame80_raw.png 80 raw
 baka-dovi shader-dump dovi_render.wgsl
 
 # 压测单帧 RPU 解析 + 1D LUT 构建 + std140 GPU Uniform 打包性能
-baka-dovi bench input.mp4 100
+baka-dovi bench input.mp4 200
+
+# 压测系统原生 HEVC 10-bit P010 硬解 + 实机 wgpu GPU 渲染吞吐
+baka-dovi bench-gpu input.mp4 200
 ```
 
 MP4 输入既支持完整的本地文件，也支持带 fast-start `moov` 的分段前缀缓冲（例如 HTTP `Range` 头部拉取数据）。容器解析器会建立完整样本索引并自动对当前缓冲区内所有驻留帧执行解析。
@@ -151,8 +154,9 @@ pub fn prepare_frame_uniforms(mp4_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::
 | --- | --- |
 | 驻留帧 RPU 解析与 MPEG-2 CRC-32 校验通过率 | 97 / 97（100%） |
 | Profile 5 中性灰无彩偏误差（`|R - G|`、`|G - B|`） | `< 1e-4`（线性 BT.2020）、`< 1e-3`（SDR BT.709）、GPU vs CPU `< 0.015` |
-| CPU 元数据管线吞吐（RPU 解析 + CRC-32 + 3×256 LUT + 3,488B Uniform 打包） | **5.6 µs/帧**（单线程 **177,064 帧/秒**，`--release`） |
-| 端到端硬件解码 + GPU 渲染（RTX 4080 DX12 `R16Unorm+Rg16Unorm` + Windows D3D11VA P010） | **1920×1080 10-bit P010**，彻底消除 Profile 5 绿紫偏色 |
+| CPU 元数据管线吞吐（Slicing-by-4 CRC-32 + 64-bit BitReader + 零分配 Uniform） | **2.8 µs/帧**（单线程 **351,435 帧/秒**，`--release`） |
+| 操作系统硬件 HEVC 10-bit 解码（Windows Media Foundation D3D11VA P010，1920×1080） | **2.53 ms/帧**（**394.8 fps**） |
+| 实机 GPU 杜比视界渲染吞吐（RTX 4080 DX12，零拷贝 `R16Unorm+Rg16Unorm` P010） | **0.433 ms/帧**（**2,306.8 fps** 纯渲染；含 1080p RGBA8 回读 **1.75 ms/帧 / 571.4 fps**） |
 | `baka-dovi-core` 与 `baka-dovi-container` 外部依赖数 | **0** |
 
 ## 开发

@@ -8,7 +8,7 @@
 
 use crate::{
     HevcDecoderConfig, HwHevcDecoder, HwdecCapabilities, HwdecError, P010Frame, Result,
-    hvcc::{HevcParameterSets, hvcc_sample_to_annexb},
+    hvcc::{HevcParameterSets, hvcc_sample_to_annexb_into},
 };
 use std::{
     ffi::{CString, c_char, c_int, c_void},
@@ -171,6 +171,7 @@ pub struct LinuxGstreamerVaapiDecoder {
     sent_param_sets: bool,
     hardware_accelerated: bool,
     backend_label: String,
+    annexb_scratch: Vec<u8>,
 }
 
 impl LinuxGstreamerVaapiDecoder {
@@ -244,6 +245,7 @@ impl LinuxGstreamerVaapiDecoder {
                 sent_param_sets: false,
                 hardware_accelerated: is_hw,
                 backend_label: label.to_string(),
+                annexb_scratch: Vec::with_capacity(256 * 1024),
             });
         }
 
@@ -278,15 +280,36 @@ impl LinuxGstreamerVaapiDecoder {
                 };
                 if unsafe { (self.api.gst_buffer_map)(buffer, &mut map, GST_MAP_READ) } != 0 {
                     if !map.data.is_null() && map.size >= y_bytes + uv_bytes {
-                        let raw =
-                            unsafe { std::slice::from_raw_parts(map.data, y_bytes + uv_bytes) };
-                        let mut y_plane = Vec::with_capacity(w * h);
-                        for pair in raw[..y_bytes].as_chunks::<2>().0 {
-                            y_plane.push(u16::from_le_bytes(*pair));
+                        let mut y_plane = vec![0u16; w * h];
+                        let mut uv_plane = vec![0u16; w * (h / 2)];
+                        #[cfg(target_endian = "little")]
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                map.data,
+                                y_plane.as_mut_ptr() as *mut u8,
+                                y_bytes,
+                            );
+                            ptr::copy_nonoverlapping(
+                                map.data.add(y_bytes),
+                                uv_plane.as_mut_ptr() as *mut u8,
+                                uv_bytes,
+                            );
                         }
-                        let mut uv_plane = Vec::with_capacity(w * (h / 2));
-                        for pair in raw[y_bytes..y_bytes + uv_bytes].as_chunks::<2>().0 {
-                            uv_plane.push(u16::from_le_bytes(*pair));
+                        #[cfg(not(target_endian = "little"))]
+                        {
+                            let raw =
+                                unsafe { std::slice::from_raw_parts(map.data, y_bytes + uv_bytes) };
+                            for (i, pair) in raw[..y_bytes].as_chunks::<2>().0.iter().enumerate() {
+                                y_plane[i] = u16::from_le_bytes(*pair);
+                            }
+                            for (i, pair) in raw[y_bytes..y_bytes + uv_bytes]
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .enumerate()
+                            {
+                                uv_plane[i] = u16::from_le_bytes(*pair);
+                            }
                         }
                         out.push(P010Frame {
                             width: self.width,
@@ -327,16 +350,23 @@ impl HwHevcDecoder for LinuxGstreamerVaapiDecoder {
     }
 
     fn push_access_unit(&mut self, hvcc_sample: &[u8], pts: i64) -> Result<Vec<P010Frame>> {
-        let mut annexb = Vec::new();
+        self.annexb_scratch.clear();
         if !self.sent_param_sets {
-            annexb.extend_from_slice(&self.params.to_annexb());
+            self.annexb_scratch
+                .extend_from_slice(&self.params.to_annexb());
             self.sent_param_sets = true;
         }
-        let payload = hvcc_sample_to_annexb(hvcc_sample, self.params.nal_length_size, true);
-        if payload.is_empty() {
+        let before = self.annexb_scratch.len();
+        hvcc_sample_to_annexb_into(
+            hvcc_sample,
+            self.params.nal_length_size,
+            true,
+            &mut self.annexb_scratch,
+        );
+        if self.annexb_scratch.len() == before {
             return Ok(Vec::new());
         }
-        annexb.extend_from_slice(&payload);
+        let annexb = self.annexb_scratch.as_slice();
 
         let buf = unsafe {
             (self.api.gst_buffer_new_allocate)(ptr::null_mut(), annexb.len(), ptr::null_mut())

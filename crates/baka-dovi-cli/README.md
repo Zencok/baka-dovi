@@ -28,4 +28,7 @@ baka-dovi shader-dump [output.wgsl]
 
 # Benchmark RPU parse + LUT build + std140 GPU uniform packing
 baka-dovi bench <input.mp4> [iterations]
+
+# Benchmark OS hardware HEVC 10-bit P010 decode + live wgpu GPU render throughput
+baka-dovi bench-gpu <input.mp4> [iterations]
 ```

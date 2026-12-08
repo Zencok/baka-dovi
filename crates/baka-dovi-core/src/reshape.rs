@@ -30,11 +30,17 @@ pub fn eval_component(mapping: &ComponentMapping, component_idx: usize, ycbcr: [
 /// Evaluate polynomial `c[0] + c[1]*x + c[2]*x^2 + ...` using Horner's method.
 #[inline]
 pub fn eval_poly(coeffs: &[f64], x: f64) -> f64 {
-    let mut acc = 0.0;
-    for &c in coeffs.iter().rev() {
-        acc = acc * x + c;
+    match coeffs {
+        [c0, c1] => c1.mul_add(x, *c0),
+        [c0, c1, c2] => c2.mul_add(x, *c1).mul_add(x, *c0),
+        _ => {
+            let mut acc = 0.0f64;
+            for &c in coeffs.iter().rev() {
+                acc = acc.mul_add(x, c);
+            }
+            acc
+        }
     }
-    acc
 }
 
 /// Evaluate 3D Multi-variate Multiple Regression (MMR) of order 1..=3.
@@ -79,7 +85,30 @@ impl Reshaper {
     pub fn from_mapping(mapping: RpuDataMapping) -> Self {
         let mut is_poly_only = [true; 3];
         let mut poly_luts = [[0.0f32; 256]; 3];
+        Self::build_luts(&mapping, &mut is_poly_only, &mut poly_luts);
+        Self {
+            mapping,
+            is_poly_only,
+            poly_luts,
+        }
+    }
 
+    /// Update mapping in-place, skipping 3×256 LUT recomputation when curves are identical.
+    pub fn update_mapping(&mut self, mapping: RpuDataMapping) {
+        if self.mapping == mapping {
+            return;
+        }
+        Self::build_luts(&mapping, &mut self.is_poly_only, &mut self.poly_luts);
+        self.mapping = mapping;
+    }
+
+    /// O(256 + P) monotonic-cursor LUT builder (avoids O(256 * P) pivot scans).
+    fn build_luts(
+        mapping: &RpuDataMapping,
+        is_poly_only: &mut [bool; 3],
+        poly_luts: &mut [[f32; 256]; 3],
+    ) {
+        const INV_255: f64 = 1.0 / 255.0;
         for cmp in 0..3 {
             let comp = &mapping.components[cmp];
             let poly_only = comp
@@ -87,20 +116,29 @@ impl Reshaper {
                 .iter()
                 .all(|c| matches!(c, MappingCurve::Poly { .. }));
             is_poly_only[cmp] = poly_only;
-            if poly_only {
+            if !poly_only {
+                continue;
+            }
+            if comp.curves.is_empty() {
                 for (i, slot) in poly_luts[cmp].iter_mut().enumerate() {
-                    let x = i as f64 / 255.0;
-                    let mut sample = [0.0; 3];
-                    sample[cmp] = x;
-                    *slot = eval_component(comp, cmp, sample) as f32;
+                    *slot = (i as f64 * INV_255) as f32;
+                }
+                continue;
+            }
+            let last_piece = comp.curves.len() - 1;
+            let mut piece = 0usize;
+            for (i, slot) in poly_luts[cmp].iter_mut().enumerate() {
+                let x = i as f64 * INV_255;
+                while piece < last_piece
+                    && piece + 1 < comp.pivots.len()
+                    && x > comp.pivots[piece + 1]
+                {
+                    piece += 1;
+                }
+                if let MappingCurve::Poly { coeffs, .. } = &comp.curves[piece] {
+                    *slot = eval_poly(coeffs, x).clamp(0.0, 1.0) as f32;
                 }
             }
-        }
-
-        Self {
-            mapping,
-            is_poly_only,
-            poly_luts,
         }
     }
 

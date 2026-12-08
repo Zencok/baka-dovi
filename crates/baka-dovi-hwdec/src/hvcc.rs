@@ -96,13 +96,15 @@ impl HevcParameterSets {
     }
 }
 
-/// Convert a length-prefixed HVCC access unit into Annex-B (`00 00 00 01 <nalu>`).
-///
-/// When `strip_dovi_rpu` is `true`, strips Dolby Vision `NAL_UNSPEC62` (RPU) and
-/// `NAL_UNSPEC63` (EL) units so strict OS HEVC decoders never reject them.
-pub fn hvcc_sample_to_annexb(sample: &[u8], nal_length_size: u8, strip_dovi_rpu: bool) -> Vec<u8> {
+/// Append a length-prefixed HVCC access unit as Annex-B (`00 00 00 01 <nalu>`) into `out`.
+pub fn hvcc_sample_to_annexb_into(
+    sample: &[u8],
+    nal_length_size: u8,
+    strip_dovi_rpu: bool,
+    out: &mut Vec<u8>,
+) {
     let len_size = usize::from(nal_length_size.clamp(1, 4));
-    let mut out = Vec::with_capacity(sample.len() + 32);
+    out.reserve(sample.len() + 32);
     let mut pos = 0usize;
 
     while pos + len_size <= sample.len() {
@@ -124,6 +126,15 @@ pub fn hvcc_sample_to_annexb(sample: &[u8], nal_length_size: u8, strip_dovi_rpu:
         out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
         out.extend_from_slice(nalu);
     }
+}
+
+/// Convert a length-prefixed HVCC access unit into Annex-B (`00 00 00 01 <nalu>`).
+///
+/// When `strip_dovi_rpu` is `true`, strips Dolby Vision `NAL_UNSPEC62` (RPU) and
+/// `NAL_UNSPEC63` (EL) units so strict OS HEVC decoders never reject them.
+pub fn hvcc_sample_to_annexb(sample: &[u8], nal_length_size: u8, strip_dovi_rpu: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sample.len() + 32);
+    hvcc_sample_to_annexb_into(sample, nal_length_size, strip_dovi_rpu, &mut out);
     out
 }
 

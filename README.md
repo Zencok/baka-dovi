@@ -48,7 +48,10 @@ baka-dovi render input.mp4 frame80_raw.png 80 raw
 baka-dovi shader-dump dovi_render.wgsl
 
 # Benchmark per-frame RPU parsing + 1D LUT generation + std140 GPU uniform packing
-baka-dovi bench input.mp4 100
+baka-dovi bench input.mp4 200
+
+# Benchmark OS hardware HEVC 10-bit P010 decode + live wgpu GPU render throughput
+baka-dovi bench-gpu input.mp4 200
 ```
 
 MP4 inputs may be complete local files or fast-start progressive prefixes (for example, an HTTP `Range` head buffer). The container parser gracefully indexes all samples from `moov` and operates on every resident sample inside the buffer.
@@ -151,8 +154,9 @@ Verified against a real production **Dolby Vision Profile 5 (`dvh1.05.04`, 1920�
 | --- | --- |
 | Resident RPU frames verified (MPEG-2 CRC-32) | 97 / 97 (100%) |
 | Profile 5 neutral-grey achromatic deviation (`|R - G|`, `|G - B|`) | `< 1e-4` (linear BT.2020), `< 1e-3` (SDR BT.709), `< 0.015` GPU vs CPU |
-| CPU metadata throughput (RPU parse + CRC-32 + 3×256 LUT + 3,488B GPU uniform pack) | **5.6 µs/frame** (**177,064 frames/sec**, single thread, `--release`) |
-| End-to-end HW decode + GPU render (RTX 4080 DX12 `R16Unorm+Rg16Unorm` + Windows D3D11VA P010) | **1920×1080 10-bit P010**, green/magenta Profile 5 shift completely eliminated |
+| CPU metadata throughput (Slicing-by-4 CRC-32 + 64-bit BitReader + zero-alloc Uniform) | **2.8 µs/frame** (**351,435 frames/sec**, single thread, `--release`) |
+| OS hardware HEVC 10-bit decode (Windows Media Foundation D3D11VA P010, 1920×1080) | **2.53 ms/frame** (**394.8 fps**) |
+| Live GPU render throughput (RTX 4080 DX12, zero-copy `R16Unorm+Rg16Unorm` P010) | **0.433 ms/frame** (**2,306.8 fps** render-only; **1.75 ms/frame / 571.4 fps** with 1080p RGBA8 readback) |
 | External crate dependencies in `baka-dovi-core` & `baka-dovi-container` | **0** |
 
 ## Development

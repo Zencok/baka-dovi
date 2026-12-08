@@ -6,7 +6,7 @@
 
 use crate::{
     HevcDecoderConfig, HwHevcDecoder, HwdecCapabilities, HwdecError, P010Frame, Result,
-    hvcc::{HevcParameterSets, hvcc_sample_to_annexb},
+    hvcc::{HevcParameterSets, hvcc_sample_to_annexb_into},
 };
 use std::{ffi::c_void, ptr};
 use windows::{
@@ -155,6 +155,7 @@ pub struct WindowsMfHevcDecoder {
     hardware_accelerated: bool,
     backend_label: String,
     sent_param_sets: bool,
+    annexb_scratch: Vec<u8>,
 }
 
 impl WindowsMfHevcDecoder {
@@ -268,6 +269,7 @@ impl WindowsMfHevcDecoder {
             hardware_accelerated,
             backend_label,
             sent_param_sets: false,
+            annexb_scratch: Vec::with_capacity(256 * 1024),
         })
     }
 
@@ -523,16 +525,23 @@ impl HwHevcDecoder for WindowsMfHevcDecoder {
     }
 
     fn push_access_unit(&mut self, hvcc_sample: &[u8], pts: i64) -> Result<Vec<P010Frame>> {
-        let mut annexb = Vec::new();
+        self.annexb_scratch.clear();
         if !self.sent_param_sets {
-            annexb.extend_from_slice(&self.params.to_annexb());
+            self.annexb_scratch
+                .extend_from_slice(&self.params.to_annexb());
             self.sent_param_sets = true;
         }
-        let sample_annexb = hvcc_sample_to_annexb(hvcc_sample, self.params.nal_length_size, true);
-        if sample_annexb.is_empty() {
+        let before = self.annexb_scratch.len();
+        hvcc_sample_to_annexb_into(
+            hvcc_sample,
+            self.params.nal_length_size,
+            true,
+            &mut self.annexb_scratch,
+        );
+        if self.annexb_scratch.len() == before {
             return Ok(Vec::new());
         }
-        annexb.extend_from_slice(&sample_annexb);
+        let annexb = self.annexb_scratch.as_slice();
 
         let sample: IMFSample = unsafe { MFCreateSample() }
             .map_err(|e| HwdecError::BackendFailure(format!("MFCreateSample: {e}")))?;
@@ -785,37 +794,79 @@ unsafe fn copy_raw_planes_to_p010(
     hardware_accelerated: bool,
 ) -> P010Frame {
     let uv_h = vis_h / 2;
-    let mut y_plane = Vec::with_capacity(vis_w * vis_h);
-    let mut uv_plane = Vec::with_capacity(vis_w * uv_h);
+    let y_count = vis_w * vis_h;
+    let uv_count = vis_w * uv_h;
+    let mut y_plane = vec![0u16; y_count];
+    let mut uv_plane = vec![0u16; uv_count];
 
     if is_p010 {
-        for r in 0..vis_h {
-            let row = unsafe { std::slice::from_raw_parts(base.add(r * stride_bytes), vis_w * 2) };
-            for pair in row.as_chunks::<2>().0 {
-                y_plane.push(u16::from_le_bytes(*pair));
+        let row_bytes = vis_w * 2;
+        #[cfg(target_endian = "little")]
+        {
+            if stride_bytes == row_bytes {
+                unsafe {
+                    ptr::copy_nonoverlapping(base, y_plane.as_mut_ptr() as *mut u8, y_count * 2);
+                    ptr::copy_nonoverlapping(
+                        base.add(plane_h * stride_bytes),
+                        uv_plane.as_mut_ptr() as *mut u8,
+                        uv_count * 2,
+                    );
+                }
+            } else {
+                for r in 0..vis_h {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            base.add(r * stride_bytes),
+                            y_plane.as_mut_ptr().add(r * vis_w) as *mut u8,
+                            row_bytes,
+                        );
+                    }
+                }
+                let uv_base = unsafe { base.add(plane_h * stride_bytes) };
+                for r in 0..uv_h {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            uv_base.add(r * stride_bytes),
+                            uv_plane.as_mut_ptr().add(r * vis_w) as *mut u8,
+                            row_bytes,
+                        );
+                    }
+                }
             }
         }
-        let uv_base = unsafe { base.add(plane_h * stride_bytes) };
-        for r in 0..uv_h {
-            let row =
-                unsafe { std::slice::from_raw_parts(uv_base.add(r * stride_bytes), vis_w * 2) };
-            for pair in row.as_chunks::<2>().0 {
-                uv_plane.push(u16::from_le_bytes(*pair));
+        #[cfg(not(target_endian = "little"))]
+        {
+            for r in 0..vis_h {
+                let row =
+                    unsafe { std::slice::from_raw_parts(base.add(r * stride_bytes), row_bytes) };
+                for (c, pair) in row.as_chunks::<2>().0.iter().enumerate() {
+                    y_plane[r * vis_w + c] = u16::from_le_bytes(*pair);
+                }
+            }
+            let uv_base = unsafe { base.add(plane_h * stride_bytes) };
+            for r in 0..uv_h {
+                let row =
+                    unsafe { std::slice::from_raw_parts(uv_base.add(r * stride_bytes), row_bytes) };
+                for (c, pair) in row.as_chunks::<2>().0.iter().enumerate() {
+                    uv_plane[r * vis_w + c] = u16::from_le_bytes(*pair);
+                }
             }
         }
     } else {
         // NV12 8-bit fallback -> expand to P010 top bits (u8 << 8)
         for r in 0..vis_h {
             let row = unsafe { std::slice::from_raw_parts(base.add(r * stride_bytes), vis_w) };
-            for &b in row {
-                y_plane.push(u16::from(b) << 8);
+            let dst = &mut y_plane[r * vis_w..(r + 1) * vis_w];
+            for (d, &b) in dst.iter_mut().zip(row) {
+                *d = u16::from(b) << 8;
             }
         }
         let uv_base = unsafe { base.add(plane_h * stride_bytes) };
         for r in 0..uv_h {
             let row = unsafe { std::slice::from_raw_parts(uv_base.add(r * stride_bytes), vis_w) };
-            for &b in row {
-                uv_plane.push(u16::from(b) << 8);
+            let dst = &mut uv_plane[r * vis_w..(r + 1) * vis_w];
+            for (d, &b) in dst.iter_mut().zip(row) {
+                *d = u16::from(b) << 8;
             }
         }
     }

@@ -1,23 +1,36 @@
 //! Bounds-checked MSB bitstream reader and ITU-T H.265 RBSP de-emulation.
+//!
+//! Uses 64-bit big-endian peeks and hardware `leading_zeros` (`LZCNT`/`CLZ`) for
+//! high-throughput fixed-width reads and Exp-Golomb (`ue`/`se`) decoding.
 
 use crate::{DoviError, Result};
+
+/// Strip H.265 emulation prevention bytes (`0x00 0x00 0x03` -> `0x00 0x00`) into `out`,
+/// reusing `out`'s existing capacity to avoid per-frame heap allocations.
+pub fn unescape_rbsp_into(src: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(src.len());
+
+    // Fast path: scan for `0x03` preceded by two zero bytes and bulk-copy spans between them.
+    let mut i = 0usize;
+    let mut copy_start = 0usize;
+    let len = src.len();
+    while i + 2 < len {
+        if src[i] == 0x00 && src[i + 1] == 0x00 && src[i + 2] == 0x03 {
+            out.extend_from_slice(&src[copy_start..i + 2]);
+            i += 3;
+            copy_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&src[copy_start..]);
+}
 
 /// Strip H.265 emulation prevention bytes (`0x00 0x00 0x03` -> `0x00 0x00`).
 pub fn unescape_rbsp(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len());
-    let mut zeros = 0u32;
-    for &b in src {
-        if zeros >= 2 && b == 0x03 {
-            zeros = 0;
-            continue;
-        }
-        out.push(b);
-        if b == 0x00 {
-            zeros = zeros.saturating_add(1);
-        } else {
-            zeros = 0;
-        }
-    }
+    unescape_rbsp_into(src, &mut out);
     out
 }
 
@@ -30,6 +43,7 @@ pub struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
+    #[inline]
     pub fn new(data: &'a [u8]) -> Self {
         Self {
             data,
@@ -53,15 +67,16 @@ impl<'a> BitReader<'a> {
         (self.bit_pos & 7) == 0
     }
 
+    #[inline]
     pub fn align_to_byte(&mut self) -> Result<()> {
         let rem = self.bit_pos & 7;
         if rem != 0 {
-            let skip = 8 - rem;
-            self.skip(skip)?;
+            self.skip(8 - rem)?;
         }
         Ok(())
     }
 
+    #[inline]
     pub fn skip(&mut self, n: usize) -> Result<()> {
         let next = self
             .bit_pos
@@ -85,6 +100,18 @@ impl<'a> BitReader<'a> {
         Ok(((byte >> shift) & 1) != 0)
     }
 
+    /// Peek up to 57 bits left-aligned in a `u64` when 8 bytes are available from `bit_pos >> 3`.
+    #[inline]
+    fn peek_aligned_u64(&self) -> Option<u64> {
+        let byte_idx = self.bit_pos >> 3;
+        let tail = self.data.get(byte_idx..byte_idx + 8)?;
+        let word = u64::from_be_bytes([
+            tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7],
+        ]);
+        Some(word << (self.bit_pos & 7))
+    }
+
+    #[inline]
     pub fn read_u64(&mut self, n: usize) -> Result<u64> {
         if n == 0 {
             return Ok(0);
@@ -95,6 +122,14 @@ impl<'a> BitReader<'a> {
         if self.bits_remaining() < n {
             return Err(DoviError::UnexpectedEof);
         }
+        // Fast path: single 64-bit load + shift for all common reads (n <= 57).
+        if n <= 57
+            && let Some(aligned) = self.peek_aligned_u64()
+        {
+            self.bit_pos += n;
+            return Ok(aligned >> (64 - n));
+        }
+
         let mut val = 0u64;
         let mut left = n;
         while left > 0 {
@@ -127,6 +162,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read two's-complement signed integer of `n` bits (`1..=64`).
+    #[inline]
     pub fn read_i64(&mut self, n: usize) -> Result<i64> {
         if n == 0 {
             return Ok(0);
@@ -135,17 +171,27 @@ impl<'a> BitReader<'a> {
         if n == 64 {
             return Ok(raw as i64);
         }
-        let sign_bit = 1u64 << (n - 1);
-        if (raw & sign_bit) != 0 {
-            let ext = !((1u64 << n) - 1);
-            Ok((raw | ext) as i64)
-        } else {
-            Ok(raw as i64)
-        }
+        let shift = 64 - n;
+        Ok(((raw << shift) as i64) >> shift)
     }
 
-    /// Read unsigned Exp-Golomb code `ue(v)`.
+    /// Read unsigned Exp-Golomb code `ue(v)` using hardware `leading_zeros` when available.
+    #[inline]
     pub fn read_ue(&mut self) -> Result<u64> {
+        if let Some(aligned) = self.peek_aligned_u64() {
+            let lz = aligned.leading_zeros() as usize;
+            if lz == 0 {
+                self.bit_pos += 1;
+                return Ok(0);
+            }
+            if lz <= 27 && (2 * lz + 1) <= 57 {
+                // `aligned` holds `lz` zeros, then `1`, then `lz` suffix bits in its top `2*lz+1` bits.
+                let code_num = (aligned >> (64 - (2 * lz + 1))) - 1;
+                self.bit_pos += 2 * lz + 1;
+                return Ok(code_num);
+            }
+        }
+
         let mut leading_zeros = 0usize;
         while !self.read_bit()? {
             leading_zeros += 1;
@@ -163,6 +209,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read signed Exp-Golomb code `se(v)`.
+    #[inline]
     pub fn read_se(&mut self) -> Result<i64> {
         let code = self.read_ue()?;
         let mag = code.div_ceil(2) as i64;
@@ -186,7 +233,7 @@ mod tests {
     #[test]
     fn reads_exp_golomb_and_signed_bits() {
         // ue: 1 -> 0, 010 -> 1, 011 -> 2, 00100 -> 3 => bits: 1 010 011 0 0100 0000
-        let buf = [0b1010_0110, 0b0100_0000];
+        let buf = [0b1010_0110, 0b0100_0000, 0, 0, 0, 0, 0, 0, 0, 0];
         let mut r = BitReader::new(&buf);
         assert_eq!(r.read_ue().unwrap(), 0);
         assert_eq!(r.read_ue().unwrap(), 1);

@@ -59,6 +59,7 @@ name = "baka-dovi-gpu"
 version = "0.1.0"
 dependencies = [
  "baka-dovi-core",
+ "bytemuck",
  "pollster",
  "wgpu",
 ]

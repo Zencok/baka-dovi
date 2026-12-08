@@ -65,16 +65,19 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 
 const PQ_M1: f32 = 0.1593017578125;
 const PQ_M2: f32 = 78.84375;
+const INV_PQ_M1: f32 = 6.277394636015326;
+const INV_PQ_M2: f32 = 0.012683313515655966;
+const INV_SRGB_GAMMA: f32 = 0.4166666666666667;
 const PQ_C1: f32 = 0.8359375;
 const PQ_C2: f32 = 18.8515625;
 const PQ_C3: f32 = 18.6875;
 
 fn pq_eotf(e: vec3<f32>) -> vec3<f32> {
     let ec = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
-    let ep = pow(ec, vec3<f32>(1.0 / PQ_M2));
+    let ep = pow(ec, vec3<f32>(INV_PQ_M2));
     let num = max(ep - vec3<f32>(PQ_C1), vec3<f32>(0.0));
     let den = max(vec3<f32>(PQ_C2) - vec3<f32>(PQ_C3) * ep, vec3<f32>(1e-6));
-    return pow(num / den, vec3<f32>(1.0 / PQ_M1));
+    return pow(num / den, vec3<f32>(INV_PQ_M1));
 }
 
 fn pq_oetf_scalar(y: f32) -> f32 {
@@ -83,10 +86,10 @@ fn pq_oetf_scalar(y: f32) -> f32 {
 }
 
 fn pq_eotf_scalar(e: f32) -> f32 {
-    let ep = pow(clamp(e, 0.0, 1.0), 1.0 / PQ_M2);
+    let ep = pow(clamp(e, 0.0, 1.0), INV_PQ_M2);
     let num = max(ep - PQ_C1, 0.0);
     let den = max(PQ_C2 - PQ_C3 * ep, 1e-6);
-    return pow(num / den, 1.0 / PQ_M1);
+    return pow(num / den, INV_PQ_M1);
 }
 
 fn sample_lut_y(x: f32) -> f32 {
@@ -159,7 +162,7 @@ fn bt2390_eetf(e: f32, src_min: f32, src_max: f32, dst_max: f32) -> f32 {
 fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
     let c = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     let lo = c * 12.92;
-    let hi = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    let hi = 1.055 * pow(c, vec3<f32>(INV_SRGB_GAMMA)) - vec3<f32>(0.055);
     return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
@@ -220,7 +223,8 @@ fn fs_main(@location(0) uv_coord: vec2<f32>) -> @location(0) vec4<f32> {
         );
     }
 
-    let sdr2020 = mapped * (10000.0 / max(u.tone_params.w, 80.0));
+    // tone_params.w stores precomputed (10000.0 / max(peak_nits, 80.0)) to avoid per-pixel division
+    let sdr2020 = mapped * u.tone_params.w;
     let lin709 = vec3<f32>(
         dot(u.bt2020_to_bt709_0.xyz, sdr2020),
         dot(u.bt2020_to_bt709_1.xyz, sdr2020),
@@ -230,38 +234,46 @@ fn fs_main(@location(0) uv_coord: vec2<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Packed `f32` uniform payload matching `DoviUniforms` in `DOVI_RENDER_WGSL`.
+/// Number of `f32` elements in [`DoviGpuUniforms`] (`218 vec4<f32>` = `872` floats).
+pub const DOVI_UNIFORM_FLOATS: usize = 872;
+/// Byte size of [`DoviGpuUniforms`] (`872 * 4` = `3,488` bytes, std140 aligned).
+pub const DOVI_UNIFORM_BYTES: usize = DOVI_UNIFORM_FLOATS * 4;
+
+/// Packed fixed-size `f32` uniform payload matching `DoviUniforms` in `DOVI_RENDER_WGSL`.
+///
+/// Stored inline (`[f32; 872]`) so per-frame uniform packing requires zero heap allocations.
 #[derive(Debug, Clone)]
 pub struct DoviGpuUniforms {
-    /// Flattened std140 float array ready for `queue.write_buffer(...)`.
-    pub floats: Vec<f32>,
+    /// Flattened std140 float array ready for zero-copy `queue.write_buffer(...)`.
+    pub floats: [f32; DOVI_UNIFORM_FLOATS],
 }
 
 impl DoviGpuUniforms {
-    /// Build a GPU uniform buffer for one frame from `Reshaper` + `ColorParams` + `OutputTarget`.
+    /// Build a GPU uniform buffer for one frame from `Reshaper` + `ColorParams` + `OutputTarget`
+    /// with zero heap allocations.
     pub fn build(reshaper: &Reshaper, color: &ColorParams, target: OutputTarget) -> Self {
-        // Total vec4 count: 12 header vec4 + 192 LUT vec4 + 14 MMR vec4 = 218 vec4 = 872 floats (3,488 bytes)
-        let mut f = Vec::with_capacity(872);
+        let mut f = [0.0f32; DOVI_UNIFORM_FLOATS];
+        let mut idx = 0usize;
 
-        let push_mat3 = |out: &mut Vec<f32>, m: [[f64; 3]; 3]| {
+        let mut push_mat3 = |m: [[f64; 3]; 3]| {
             for row in m {
-                out.push(row[0] as f32);
-                out.push(row[1] as f32);
-                out.push(row[2] as f32);
-                out.push(0.0);
+                f[idx] = row[0] as f32;
+                f[idx + 1] = row[1] as f32;
+                f[idx + 2] = row[2] as f32;
+                f[idx + 3] = 0.0;
+                idx += 4;
             }
         };
 
-        push_mat3(&mut f, color.ycc_to_rgb);
-        push_mat3(&mut f, color.lms_to_bt2020);
-        push_mat3(&mut f, BT2020_TO_BT709);
+        push_mat3(color.ycc_to_rgb);
+        push_mat3(color.lms_to_bt2020);
+        push_mat3(BT2020_TO_BT709);
 
-        f.extend_from_slice(&[
-            color.ycc_offset[0] as f32,
-            color.ycc_offset[1] as f32,
-            color.ycc_offset[2] as f32,
-            color.signal_color_space as f32,
-        ]);
+        f[idx] = color.ycc_offset[0] as f32;
+        f[idx + 1] = color.ycc_offset[1] as f32;
+        f[idx + 2] = color.ycc_offset[2] as f32;
+        f[idx + 3] = color.signal_color_space as f32;
+        idx += 4;
 
         let (mode_id, peak_nits) = match target {
             OutputTarget::SdrBt709 { peak_nits } => (0.0f32, peak_nits),
@@ -269,24 +281,24 @@ impl DoviGpuUniforms {
             OutputTarget::LinearBt2020 => (2.0f32, 10_000.0),
         };
         let dst_max_pq = nits_to_pq(peak_nits);
+        let sdr_scale = (10_000.0 / peak_nits.max(80.0)) as f32;
 
-        f.extend_from_slice(&[
-            color.scene_min_pq as f32,
-            color.scene_max_pq as f32,
-            dst_max_pq as f32,
-            peak_nits as f32,
-        ]);
+        f[idx] = color.scene_min_pq as f32;
+        f[idx + 1] = color.scene_max_pq as f32;
+        f[idx + 2] = dst_max_pq as f32;
+        f[idx + 3] = sdr_scale;
+        idx += 4;
 
-        f.extend_from_slice(&[
-            mode_id,
-            if reshaper.is_poly_only[0] { 1.0 } else { 0.0 },
-            if reshaper.is_poly_only[1] { 1.0 } else { 0.0 },
-            if reshaper.is_poly_only[2] { 1.0 } else { 0.0 },
-        ]);
+        f[idx] = mode_id;
+        f[idx + 1] = if reshaper.is_poly_only[0] { 1.0 } else { 0.0 };
+        f[idx + 2] = if reshaper.is_poly_only[1] { 1.0 } else { 0.0 };
+        f[idx + 3] = if reshaper.is_poly_only[2] { 1.0 } else { 0.0 };
+        idx += 4;
 
-        // 3 x 256 LUT floats
+        // 3 x 256 LUT floats (memcpy)
         for lut in &reshaper.poly_luts {
-            f.extend_from_slice(lut);
+            f[idx..idx + 256].copy_from_slice(lut);
+            idx += 256;
         }
 
         // Pack first MMR segment for Cb (1) and Cr (2)
@@ -303,27 +315,22 @@ impl DoviGpuUniforms {
                     _ => None,
                 });
             if let Some((order, constant, coeffs)) = mmr {
-                f.extend_from_slice(&[constant as f32, order as f32, 0.0, 0.0]);
+                f[idx] = constant as f32;
+                f[idx + 1] = order as f32;
+                idx += 4;
                 for o in 0..3 {
                     if let Some(row) = coeffs.get(o) {
-                        f.extend_from_slice(&[
-                            row[0] as f32,
-                            row[1] as f32,
-                            row[2] as f32,
-                            row[3] as f32,
-                            row[4] as f32,
-                            row[5] as f32,
-                            row[6] as f32,
-                            0.0,
-                        ]);
-                    } else {
-                        f.extend_from_slice(&[0.0; 8]);
+                        for k in 0..7 {
+                            f[idx + k] = row[k] as f32;
+                        }
                     }
+                    idx += 8;
                 }
             } else {
-                f.extend_from_slice(&[0.0; 28]);
+                idx += 28;
             }
         }
+        debug_assert_eq!(idx, DOVI_UNIFORM_FLOATS);
 
         Self { floats: f }
     }
@@ -332,48 +339,68 @@ impl DoviGpuUniforms {
     /// reshaping and IPTPQc2 conversion (treats input as standard BT.2020 YCbCr PQ).
     /// Useful for visual A/B verification against un-reshaped Profile 5 playback.
     pub fn raw_ycbcr_bypass(target: OutputTarget) -> Self {
-        let mut f = Vec::with_capacity(872);
+        let mut f = [0.0f32; DOVI_UNIFORM_FLOATS];
+        let mut idx = 0usize;
         let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let push_mat3 = |out: &mut Vec<f32>, m: [[f64; 3]; 3]| {
+        let mut push_mat3 = |m: [[f64; 3]; 3]| {
             for row in m {
-                out.push(row[0] as f32);
-                out.push(row[1] as f32);
-                out.push(row[2] as f32);
-                out.push(0.0);
+                f[idx] = row[0] as f32;
+                f[idx + 1] = row[1] as f32;
+                f[idx + 2] = row[2] as f32;
+                idx += 4;
             }
         };
-        push_mat3(&mut f, identity);
-        push_mat3(&mut f, identity);
-        push_mat3(&mut f, BT2020_TO_BT709);
-        f.extend_from_slice(&[0.0, 0.5, 0.5, 0.0]);
+        push_mat3(identity);
+        push_mat3(identity);
+        push_mat3(BT2020_TO_BT709);
+
+        f[idx + 1] = 0.5;
+        f[idx + 2] = 0.5;
+        idx += 4;
+
         let (mode_id, peak_nits) = match target {
             OutputTarget::SdrBt709 { peak_nits } => (0.0f32, peak_nits),
             OutputTarget::Hdr10Bt2020 { peak_nits } => (1.0f32, peak_nits),
             OutputTarget::LinearBt2020 => (2.0f32, 10_000.0),
         };
         let dst_max_pq = nits_to_pq(peak_nits);
-        f.extend_from_slice(&[
-            0.0,
-            nits_to_pq(1000.0) as f32,
-            dst_max_pq as f32,
-            peak_nits as f32,
-        ]);
-        f.extend_from_slice(&[mode_id, 1.0, 1.0, 1.0]);
+        let sdr_scale = (10_000.0 / peak_nits.max(80.0)) as f32;
+        f[idx + 1] = nits_to_pq(1000.0) as f32;
+        f[idx + 2] = dst_max_pq as f32;
+        f[idx + 3] = sdr_scale;
+        idx += 4;
+
+        f[idx] = mode_id;
+        f[idx + 1] = 1.0;
+        f[idx + 2] = 1.0;
+        f[idx + 3] = 1.0;
+        idx += 4;
+
         for _ in 0..3 {
             for i in 0..256 {
-                f.push(i as f32 / 255.0);
+                f[idx + i] = i as f32 * (1.0 / 255.0);
             }
+            idx += 256;
         }
-        f.extend_from_slice(&[0.0; 56]);
         Self { floats: f }
+    }
+
+    /// Write little-endian bytes directly into a caller-provided stack/reusable array (zero allocation).
+    pub fn write_le_bytes_into(&self, out: &mut [u8; DOVI_UNIFORM_BYTES]) {
+        for (i, &v) in self.floats.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    /// Serialize to a fixed-size little-endian byte array (zero heap allocation).
+    pub fn to_le_bytes_array(&self) -> [u8; DOVI_UNIFORM_BYTES] {
+        let mut out = [0u8; DOVI_UNIFORM_BYTES];
+        self.write_le_bytes_into(&mut out);
+        out
     }
 
     /// Serialize to little-endian byte vector for `wgpu::Queue::write_buffer` (100% safe Rust).
     pub fn to_le_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.floats.len() * 4);
-        for &v in &self.floats {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out
+        self.to_le_bytes_array().to_vec()
     }
 }

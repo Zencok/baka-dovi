@@ -9,5 +9,6 @@ readme = "README.md"
 
 [dependencies]
 baka-dovi-core = { path = "../baka-dovi-core" }
+bytemuck = "1"
 pollster = "0.4"
 wgpu = "24"
