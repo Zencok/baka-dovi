@@ -172,6 +172,7 @@ pub struct LinuxGstreamerVaapiDecoder {
     hardware_accelerated: bool,
     backend_label: String,
     annexb_scratch: Vec<u8>,
+    frame_pool: Vec<P010Frame>,
 }
 
 impl LinuxGstreamerVaapiDecoder {
@@ -246,6 +247,7 @@ impl LinuxGstreamerVaapiDecoder {
                 hardware_accelerated: is_hw,
                 backend_label: label.to_string(),
                 annexb_scratch: Vec::with_capacity(256 * 1024),
+                frame_pool: Vec::with_capacity(4),
             });
         }
 
@@ -254,7 +256,7 @@ impl LinuxGstreamerVaapiDecoder {
         ))
     }
 
-    fn pull_samples(&self, timeout_ns: u64, pts: i64) -> Vec<P010Frame> {
+    fn pull_samples(&mut self, timeout_ns: u64, pts: i64) -> Vec<P010Frame> {
         let mut out = Vec::new();
         let w = self.width as usize;
         let h = self.height as usize;
@@ -280,8 +282,18 @@ impl LinuxGstreamerVaapiDecoder {
                 };
                 if unsafe { (self.api.gst_buffer_map)(buffer, &mut map, GST_MAP_READ) } != 0 {
                     if !map.data.is_null() && map.size >= y_bytes + uv_bytes {
-                        let mut y_plane = vec![0u16; w * h];
-                        let mut uv_plane = vec![0u16; w * (h / 2)];
+                        let y_count = w * h;
+                        let uv_count = w * (h / 2);
+                        let (mut y_plane, mut uv_plane) = if let Some(mut f) = self.frame_pool.pop()
+                        {
+                            f.y_plane.clear();
+                            f.uv_plane.clear();
+                            f.y_plane.reserve(y_count);
+                            f.uv_plane.reserve(uv_count);
+                            (f.y_plane, f.uv_plane)
+                        } else {
+                            (Vec::with_capacity(y_count), Vec::with_capacity(uv_count))
+                        };
                         #[cfg(target_endian = "little")]
                         unsafe {
                             ptr::copy_nonoverlapping(
@@ -289,14 +301,18 @@ impl LinuxGstreamerVaapiDecoder {
                                 y_plane.as_mut_ptr() as *mut u8,
                                 y_bytes,
                             );
+                            y_plane.set_len(y_count);
                             ptr::copy_nonoverlapping(
                                 map.data.add(y_bytes),
                                 uv_plane.as_mut_ptr() as *mut u8,
                                 uv_bytes,
                             );
+                            uv_plane.set_len(uv_count);
                         }
                         #[cfg(not(target_endian = "little"))]
                         {
+                            y_plane.resize(y_count, 0);
+                            uv_plane.resize(uv_count, 0);
                             let raw =
                                 unsafe { std::slice::from_raw_parts(map.data, y_bytes + uv_bytes) };
                             for (i, pair) in raw[..y_bytes].as_chunks::<2>().0.iter().enumerate() {
@@ -405,6 +421,12 @@ impl HwHevcDecoder for LinuxGstreamerVaapiDecoder {
             let _ = (self.api.gst_app_src_end_of_stream)(self.appsrc);
         }
         Ok(self.pull_samples(250_000_000, 0))
+    }
+
+    fn recycle_frame(&mut self, frame: P010Frame) {
+        if self.frame_pool.len() < 8 {
+            self.frame_pool.push(frame);
+        }
     }
 }
 

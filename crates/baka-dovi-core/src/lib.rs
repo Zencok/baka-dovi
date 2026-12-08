@@ -60,12 +60,16 @@ impl std::error::Error for DoviError {}
 pub type Result<T> = std::result::Result<T, DoviError>;
 
 /// Stateful Dolby Vision frame processor supporting `use_prev_vdr_rpu_flag` caching,
-/// reusable RBSP scratch buffers, and automatic deduplication of unchanged reshaping curves.
+/// reusable RBSP scratch buffers, automatic deduplication of unchanged reshaping curves,
+/// and cached precomputed `OutputTarget` constants.
 #[derive(Debug, Default, Clone)]
 pub struct DoviPipeline {
     last_reshaper: Option<Reshaper>,
     last_color: Option<ColorParams>,
     rbsp_scratch: Vec<u8>,
+    cached_target: Option<(OutputTarget, f32, f32, f64)>,
+    cached_uniforms: Option<DoviGpuUniforms>,
+    uniforms_dirty: bool,
 }
 
 impl DoviPipeline {
@@ -78,22 +82,86 @@ impl DoviPipeline {
         self.last_reshaper = None;
         self.last_color = None;
         self.rbsp_scratch.clear();
+        self.cached_uniforms = None;
+        self.uniforms_dirty = true;
     }
 
-    /// Ingest a raw `NAL_UNSPEC62` Dolby Vision RPU packet and update active frame state.
+    /// Ingest a raw `NAL_UNSPEC62` Dolby Vision RPU packet, returning full parsed metadata.
     pub fn push_rpu_nalu(&mut self, raw: &[u8]) -> Result<DoviRpu> {
         let rpu = DoviRpu::parse_unspec62_nalu_with_scratch(raw, &mut self.rbsp_scratch)?;
-        if let Some(mapping) = rpu.mapping.clone() {
+        if let Some(mapping) = rpu.mapping {
             if let Some(ref mut reshaper) = self.last_reshaper {
-                reshaper.update_mapping(mapping);
+                if reshaper.update_mapping(mapping) {
+                    self.uniforms_dirty = true;
+                }
             } else {
                 self.last_reshaper = Some(Reshaper::from_mapping(mapping));
+                self.uniforms_dirty = true;
             }
         }
         if let Some(ref dm) = rpu.dm_data {
-            self.last_color = Some(ColorParams::from_dm(dm));
+            let color = ColorParams::from_dm(dm);
+            if self.last_color.as_ref() != Some(&color) {
+                self.last_color = Some(color);
+                self.uniforms_dirty = true;
+            }
         }
         Ok(rpu)
+    }
+
+    /// Zero-heap-allocation real-time playback hot path: verifies MPEG-2 CRC-32 and updates
+    /// active reshaper + color parameters directly without allocating extension-block vectors.
+    /// Returns the verified 32-bit CRC.
+    pub fn ingest_rpu_nalu_fast(&mut self, raw: &[u8]) -> Result<u32> {
+        let (header, mapping, color, crc) = rpu::parse_unspec62_fast(raw, &mut self.rbsp_scratch)?;
+        let _ = header;
+        if let Some(mapping) = mapping {
+            if let Some(ref mut reshaper) = self.last_reshaper {
+                if reshaper.update_mapping(mapping) {
+                    self.uniforms_dirty = true;
+                }
+            } else {
+                self.last_reshaper = Some(Reshaper::from_mapping(mapping));
+                self.uniforms_dirty = true;
+            }
+        }
+        if let Some(color) = color
+            && self.last_color.as_ref() != Some(&color)
+        {
+            self.last_color = Some(color);
+            self.uniforms_dirty = true;
+        }
+        Ok(crc)
+    }
+
+    /// Return a borrowed reference to the cached GPU uniform payload, rebuilding only when
+    /// reshaping curves, DM color metadata, or `OutputTarget` actually changed.
+    pub fn gpu_uniforms_ref(&mut self, target: OutputTarget) -> Option<&DoviGpuUniforms> {
+        let target_changed = self
+            .cached_target
+            .map(|(t, _, _, _)| t != target)
+            .unwrap_or(true);
+        if target_changed {
+            let (mode_id, peak_nits) = match target {
+                OutputTarget::SdrBt709 { peak_nits } => (0.0f32, peak_nits),
+                OutputTarget::Hdr10Bt2020 { peak_nits } => (1.0f32, peak_nits),
+                OutputTarget::LinearBt2020 => (2.0f32, 10_000.0),
+            };
+            let dst_max_pq = nits_to_pq(peak_nits) as f32;
+            let sdr_scale = 10_000.0 / peak_nits.max(80.0);
+            self.cached_target = Some((target, mode_id, dst_max_pq, sdr_scale));
+            self.uniforms_dirty = true;
+        }
+        if self.uniforms_dirty || self.cached_uniforms.is_none() {
+            let reshaper = self.last_reshaper.as_ref()?;
+            let color = self.last_color.as_ref()?;
+            let (_, mode_id, dst_max_pq, sdr_scale) = self.cached_target?;
+            self.cached_uniforms = Some(DoviGpuUniforms::build_precomputed(
+                reshaper, color, mode_id, dst_max_pq, sdr_scale,
+            ));
+            self.uniforms_dirty = false;
+        }
+        self.cached_uniforms.as_ref()
     }
 
     /// Build GPU uniform payload for the currently active frame.
@@ -165,9 +233,9 @@ mod tests {
         assert!(rpu.header.bl_video_full_range_flag);
 
         let mapping = rpu.mapping.as_ref().expect("mapping present");
-        assert_eq!(mapping.components[0].curves.len(), 8);
-        assert_eq!(mapping.components[1].curves.len(), 1);
-        assert_eq!(mapping.components[2].curves.len(), 1);
+        assert_eq!(mapping.components[0].curves().len(), 8);
+        assert_eq!(mapping.components[1].curves().len(), 1);
+        assert_eq!(mapping.components[2].curves().len(), 1);
 
         let dm = rpu.dm_data.as_ref().expect("DM present");
         assert_eq!(dm.signal_color_space, 2);

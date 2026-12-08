@@ -154,9 +154,10 @@ Verified against a real production **Dolby Vision Profile 5 (`dvh1.05.04`, 1920�
 | --- | --- |
 | Resident RPU frames verified (MPEG-2 CRC-32) | 97 / 97 (100%) |
 | Profile 5 neutral-grey achromatic deviation (`|R - G|`, `|G - B|`) | `< 1e-4` (linear BT.2020), `< 1e-3` (SDR BT.709), `< 0.015` GPU vs CPU |
-| CPU metadata throughput (Slicing-by-4 CRC-32 + 64-bit BitReader + zero-alloc Uniform) | **2.8 µs/frame** (**351,435 frames/sec**, single thread, `--release`) |
-| OS hardware HEVC 10-bit decode (Windows Media Foundation D3D11VA P010, 1920×1080) | **2.53 ms/frame** (**394.8 fps**) |
-| Live GPU render throughput (RTX 4080 DX12, zero-copy `R16Unorm+Rg16Unorm` P010) | **0.433 ms/frame** (**2,306.8 fps** render-only; **1.75 ms/frame / 571.4 fps** with 1080p RGBA8 readback) |
+| CPU metadata throughput — full metadata (`push_rpu_nalu` + Slicing-by-8 CRC-32) | **1.88 µs/frame** (**531,871 frames/sec**, single thread, `--release`) |
+| CPU metadata throughput — zero-alloc playback hot path (`ingest_rpu_nalu_fast`) | **1.05 µs/frame** (**949,096 frames/sec**, 0 heap allocs/frame) |
+| OS hardware HEVC 10-bit decode (Windows D3D11VA P010, pooled, 1920×1080) | **1.79 ms/frame** (**557.1 fps**) |
+| Live GPU render throughput (RTX 4080 DX12, zero-copy `R16Unorm+Rg16Unorm` P010) | **0.385 ms/frame** (**2,597.2 fps** upload+draw; **0.065 ms / 15,459 fps** zero-PCIe-copy shader; **1.07 ms / 936.7 fps** mapped RGBA8 readback) |
 | External crate dependencies in `baka-dovi-core` & `baka-dovi-container` | **0** |
 
 ## Development

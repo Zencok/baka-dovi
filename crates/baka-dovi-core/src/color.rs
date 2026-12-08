@@ -186,7 +186,7 @@ pub fn bt2390_eetf_pq(e: f64, src_min_pq: f64, src_max_pq: f64, dst_max_pq: f64)
 }
 
 /// Per-frame Dolby Vision color conversion parameters derived from `VdrDmData`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColorParams {
     pub signal_color_space: u8,
     pub ycc_to_rgb: [[f64; 3]; 3],
@@ -200,24 +200,41 @@ pub struct ColorParams {
 impl ColorParams {
     /// Build frame color parameters from parsed `VdrDmData`.
     pub fn from_dm(dm: &VdrDmData) -> Self {
-        let ycc_to_rgb = dm.ycc_to_rgb_matrix();
-        let ycc_offset = dm.ycc_to_rgb_offset_f64();
-        let rgb_to_lms = dm.rgb_to_lms_matrix();
-        // Profile 5 IPTPQc2: RPU `rgb_to_lms` carries the linear LMS inverse cross-talk
-        // matrix, followed by BT.2020 HPE LMS -> linear BT.2020 RGB.
-        let lms_to_bt2020 = mul_mat3_mat3(DOVI_HPE_LMS_TO_BT2020, rgb_to_lms);
-
         let (min_pq12, max_pq12, avg_pq12) = if let Some(l1) = dm.level1() {
             (l1.min_pq, l1.max_pq, l1.avg_pq)
         } else {
             (dm.source_min_pq, dm.source_max_pq, 2048)
         };
+        Self::from_raw_fields(
+            dm.signal_color_space,
+            dm.ycc_to_rgb_matrix(),
+            dm.ycc_to_rgb_offset_f64(),
+            dm.rgb_to_lms_matrix(),
+            min_pq12,
+            max_pq12,
+            avg_pq12,
+        )
+    }
+
+    /// Build frame color parameters directly from parsed DM matrices & PQ bounds (zero allocation).
+    pub fn from_raw_fields(
+        signal_color_space: u8,
+        ycc_to_rgb: [[f64; 3]; 3],
+        ycc_offset: [f64; 3],
+        rgb_to_lms: [[f64; 3]; 3],
+        min_pq12: u16,
+        max_pq12: u16,
+        avg_pq12: u16,
+    ) -> Self {
+        // Profile 5 IPTPQc2: RPU `rgb_to_lms` carries the linear LMS inverse cross-talk
+        // matrix, followed by BT.2020 HPE LMS -> linear BT.2020 RGB.
+        let lms_to_bt2020 = mul_mat3_mat3(DOVI_HPE_LMS_TO_BT2020, rgb_to_lms);
         let scene_min_pq = (min_pq12 as f64 / 4095.0).clamp(0.0, 0.2);
         let scene_max_pq = (max_pq12 as f64 / 4095.0).clamp(0.5, 1.0);
         let scene_avg_pq = (avg_pq12 as f64 / 4095.0).clamp(scene_min_pq, scene_max_pq);
 
         Self {
-            signal_color_space: dm.signal_color_space,
+            signal_color_space,
             ycc_to_rgb,
             ycc_offset,
             lms_to_bt2020,

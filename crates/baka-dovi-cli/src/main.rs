@@ -164,7 +164,7 @@ fn cmd_inspect(input: Option<&str>) -> Result<(), String> {
             if let Some(ref map) = rpu.mapping {
                 for (c, comp) in map.components.iter().enumerate() {
                     let kinds: Vec<String> = comp
-                        .curves
+                        .curves()
                         .iter()
                         .map(|cv| match cv {
                             MappingCurve::Poly { order, .. } => format!("Poly(ord={order})"),
@@ -173,7 +173,7 @@ fn cmd_inspect(input: Option<&str>) -> Result<(), String> {
                         .collect();
                     println!(
                         "  Channel {c} Map:  {} pieces [{}]",
-                        comp.curves.len(),
+                        comp.curves().len(),
                         kinds.join(", ")
                     );
                 }
@@ -378,7 +378,7 @@ fn cmd_bench(input: Option<&str>, iterations: usize) -> Result<(), String> {
     for _ in 0..iterations {
         for pkt in &rpu_packets {
             let _ = pipeline.push_rpu_nalu(pkt).map_err(|e| e.to_string())?;
-            let _u = pipeline.build_gpu_uniforms(target);
+            let _u = pipeline.gpu_uniforms_ref(target);
             total_frames += 1;
         }
     }
@@ -386,11 +386,35 @@ fn cmd_bench(input: Option<&str>, iterations: usize) -> Result<(), String> {
     let fps = total_frames as f64 / elapsed.as_secs_f64();
     let us_per_frame = (elapsed.as_secs_f64() * 1_000_000.0) / total_frames as f64;
     println!(
-        "Benchmarked {total_frames} RPU+LUT+Uniform frames ({} unique x {iterations} iters) in {:.2} ms -> {:.1} us/frame ({:.0} frames/sec)",
+        "Full Metadata Path: {total_frames} frames ({} unique x {iterations} iters) in {:.2} ms -> {:.2} us/frame ({:.0} frames/sec)",
         rpu_packets.len(),
         elapsed.as_secs_f64() * 1000.0,
         us_per_frame,
         fps
+    );
+
+    // Zero-heap-allocation real-time playback hot path
+    let start_fast = Instant::now();
+    let mut fast_pipe = DoviPipeline::new();
+    let mut fast_frames = 0usize;
+    for _ in 0..iterations {
+        for pkt in &rpu_packets {
+            let _crc = fast_pipe
+                .ingest_rpu_nalu_fast(pkt)
+                .map_err(|e| e.to_string())?;
+            let _u = fast_pipe.gpu_uniforms_ref(target);
+            fast_frames += 1;
+        }
+    }
+    let elapsed_fast = start_fast.elapsed();
+    let fps_fast = fast_frames as f64 / elapsed_fast.as_secs_f64();
+    let us_fast = (elapsed_fast.as_secs_f64() * 1_000_000.0) / fast_frames as f64;
+    println!(
+        "Zero-Alloc Path:    {fast_frames} frames ({} unique x {iterations} iters) in {:.2} ms -> {:.2} us/frame ({:.0} frames/sec)",
+        rpu_packets.len(),
+        elapsed_fast.as_secs_f64() * 1000.0,
+        us_fast,
+        fps_fast
     );
     Ok(())
 }
@@ -465,7 +489,8 @@ fn cmd_render(
 
     let mut rpu_by_pts: HashMap<i64, Vec<u8>> = HashMap::new();
     let mut rpu_in_order: Vec<Vec<u8>> = Vec::new();
-    let mut decoded_frames = Vec::new();
+    let mut decoded_count = 0usize;
+    let mut target_frame = None;
 
     let t_decode = Instant::now();
     for sample in track.samples.iter().take(resident) {
@@ -475,26 +500,37 @@ fn cmd_render(
             rpu_in_order.push(raw_rpu.to_vec());
         }
         if let Some(sample_bytes) = track.sample_bytes(&bytes, sample) {
-            let mut frames = decoder
+            let frames = decoder
                 .push_access_unit(sample_bytes, pts_i64)
                 .map_err(|e| e.to_string())?;
-            decoded_frames.append(&mut frames);
-            if decoded_frames.len() > frame_index {
+            for f in frames {
+                if decoded_count == frame_index {
+                    target_frame = Some(f);
+                } else {
+                    decoder.recycle_frame(f);
+                }
+                decoded_count += 1;
+            }
+            if target_frame.is_some() {
                 break;
             }
         }
     }
-    if decoded_frames.len() <= frame_index {
-        let mut flushed = decoder.flush().map_err(|e| e.to_string())?;
-        decoded_frames.append(&mut flushed);
+    if target_frame.is_none() {
+        let flushed = decoder.flush().map_err(|e| e.to_string())?;
+        for f in flushed {
+            if decoded_count == frame_index {
+                target_frame = Some(f);
+            } else {
+                decoder.recycle_frame(f);
+            }
+            decoded_count += 1;
+        }
     }
     let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
 
-    let frame = decoded_frames.get(frame_index).ok_or_else(|| {
-        format!(
-            "decoder yielded only {} frame(s); cannot render frame #{frame_index}",
-            decoded_frames.len()
-        )
+    let frame = target_frame.ok_or_else(|| {
+        format!("decoder yielded only {decoded_count} frame(s); cannot render frame #{frame_index}")
     })?;
 
     let mut pipeline = DoviPipeline::new();
@@ -583,32 +619,44 @@ fn cmd_bench_gpu(input: Option<&str>, gpu_iters: usize) -> Result<(), String> {
     let target = OutputTarget::SdrBt709 { peak_nits: 203.0 };
 
     // 1. Measure real OS hardware HEVC 10-bit P010 decode across all resident samples
+    //    recycling frames back into the decoder buffer pool (steady-state player behavior)
     let t_dec = Instant::now();
-    let mut decoded_frames = Vec::with_capacity(resident);
+    let mut decoded_count = 0usize;
+    let mut last_frame = None;
     for sample in track.samples.iter().take(resident) {
         if let Some(raw_rpu) = track.extract_sample_rpus(&bytes, sample).first() {
-            let _ = pipeline.push_rpu_nalu(raw_rpu).map_err(|e| e.to_string())?;
-            last_uniforms = pipeline.build_gpu_uniforms(target);
+            let _ = pipeline
+                .ingest_rpu_nalu_fast(raw_rpu)
+                .map_err(|e| e.to_string())?;
+            last_uniforms = pipeline.gpu_uniforms_ref(target).cloned();
         }
         if let Some(sample_bytes) = track.sample_bytes(&bytes, sample) {
-            let mut frames = decoder
+            let frames = decoder
                 .push_access_unit(sample_bytes, sample.pts as i64)
                 .map_err(|e| e.to_string())?;
-            decoded_frames.append(&mut frames);
+            for f in frames {
+                if let Some(prev) = last_frame.replace(f) {
+                    decoder.recycle_frame(prev);
+                }
+                decoded_count += 1;
+            }
         }
     }
-    let mut flushed = decoder.flush().map_err(|e| e.to_string())?;
-    decoded_frames.append(&mut flushed);
+    let flushed = decoder.flush().map_err(|e| e.to_string())?;
+    for f in flushed {
+        if let Some(prev) = last_frame.replace(f) {
+            decoder.recycle_frame(prev);
+        }
+        decoded_count += 1;
+    }
     let dec_secs = t_dec.elapsed().as_secs_f64();
-    let dec_fps = decoded_frames.len() as f64 / dec_secs.max(1e-9);
-    let dec_ms = (dec_secs * 1000.0) / decoded_frames.len().max(1) as f64;
+    let dec_fps = decoded_count as f64 / dec_secs.max(1e-9);
+    let dec_ms = (dec_secs * 1000.0) / decoded_count.max(1) as f64;
 
-    let sample_frame = decoded_frames
-        .last()
-        .ok_or("hardware decoder produced 0 frames")?;
+    let sample_frame = last_frame.ok_or("hardware decoder produced 0 frames")?;
     let uniforms = last_uniforms.ok_or("no Dolby Vision RPU parsed")?;
 
-    // 2. Measure real wgpu GPU render throughput (zero-copy P010 upload + WGSL pass)
+    // 2. Measure real wgpu GPU upload + WGSL render throughput (zero-copy bytemuck P010 upload)
     let mut renderer = DoviGpuRenderer::new_headless(wgpu::TextureFormat::Rgba8Unorm)
         .map_err(|e| e.to_string())?;
     let view = P010FrameView {
@@ -639,27 +687,40 @@ fn cmd_bench_gpu(input: Option<&str>, gpu_iters: usize) -> Result<(), String> {
     let gpu_fps = gpu_iters as f64 / gpu_secs.max(1e-9);
     let gpu_ms = (gpu_secs * 1000.0) / gpu_iters.max(1) as f64;
 
-    // 3. Measure steady-state GPU render + CPU RGBA8 readback (reused staging buffer)
+    // 3. Measure pure resident GPU shader throughput (zero PCIe copy — external DXGI/IOSurface/DMA-BUF bound)
+    let shader_iters = (gpu_iters * 3).max(500);
+    let t_sh = Instant::now();
+    for _ in 0..shader_iters {
+        renderer
+            .render_resident_offscreen(&uniforms)
+            .map_err(|e| e.to_string())?;
+    }
+    renderer.wait_idle();
+    let sh_secs = t_sh.elapsed().as_secs_f64();
+    let sh_fps = shader_iters as f64 / sh_secs.max(1e-9);
+    let sh_ms = (sh_secs * 1000.0) / shader_iters as f64;
+
+    // 4. Measure steady-state GPU render + zero-copy mapped RGBA8 readback
     let rb_iters = gpu_iters.clamp(5, 30);
-    let mut rgba_buf = Vec::new();
-    renderer
-        .render_to_rgba8_into(&view, &uniforms, &mut rgba_buf)
-        .map_err(|e| e.to_string())?;
+    let mut checksum = 0u64;
     let t_rb = Instant::now();
     for _ in 0..rb_iters {
         renderer
-            .render_to_rgba8_into(&view, &uniforms, &mut rgba_buf)
+            .render_to_rgba8_with(&view, &uniforms, |mapped, _pitch| {
+                checksum = checksum.wrapping_add(u64::from(mapped[0]));
+            })
             .map_err(|e| e.to_string())?;
     }
     let rb_secs = t_rb.elapsed().as_secs_f64();
     let rb_fps = rb_iters as f64 / rb_secs.max(1e-9);
     let rb_ms = (rb_secs * 1000.0) / rb_iters as f64;
+    let _ = checksum;
 
     let gpu_info = renderer.adapter_info();
     println!(
-        "HW HEVC Decode:   {} -> {} frames ({}x{} 10-bit P010) in {:.1} ms -> {:.2} ms/frame ({:.1} fps)",
+        "HW HEVC Decode:   {} -> {} frames ({}x{} 10-bit P010, pooled) in {:.1} ms -> {:.2} ms/frame ({:.1} fps)",
         decoder.backend_name(),
-        decoded_frames.len(),
+        decoded_count,
         sample_frame.width,
         sample_frame.height,
         dec_secs * 1000.0,
@@ -667,7 +728,7 @@ fn cmd_bench_gpu(input: Option<&str>, gpu_iters: usize) -> Result<(), String> {
         dec_fps
     );
     println!(
-        "GPU Render Only:  {} ({}, native_p010={}) -> {} frames in {:.1} ms -> {:.3} ms/frame ({:.1} fps)",
+        "GPU Upload+Draw:  {} ({}, native_p010={}) -> {} frames in {:.1} ms -> {:.3} ms/frame ({:.1} fps)",
         gpu_info.name,
         gpu_info.backend,
         gpu_info.native_p010_unorm,
@@ -677,7 +738,14 @@ fn cmd_bench_gpu(input: Option<&str>, gpu_iters: usize) -> Result<(), String> {
         gpu_fps
     );
     println!(
-        "GPU + Readback:   {} frames ({}x{} RGBA8) in {:.1} ms -> {:.2} ms/frame ({:.1} fps)",
+        "GPU Zero-Copy:    {} resident frames (shader-only, no PCIe) in {:.1} ms -> {:.3} ms/frame ({:.1} fps)",
+        shader_iters,
+        sh_secs * 1000.0,
+        sh_ms,
+        sh_fps
+    );
+    println!(
+        "GPU + Readback:   {} frames ({}x{} RGBA8, mapped) in {:.1} ms -> {:.2} ms/frame ({:.1} fps)",
         rb_iters,
         sample_frame.width,
         sample_frame.height,

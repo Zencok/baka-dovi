@@ -27,7 +27,7 @@ struct DoviUniforms {
     bt2020_to_bt709_2: vec4<f32>,
     // xyz = ycc_offset, w = signal_color_space (2.0 = Profile 5 IPTPQc2)
     ycc_offset_and_cs: vec4<f32>,
-    // x = scene_min_pq, y = scene_max_pq, z = dst_max_pq, w = target_peak_nits
+    // x = scene_min_pq, y = scene_max_pq, z = dst_max_pq, w = inv_span (1.0 / max(scene_max - scene_min, 1e-5))
     tone_params: vec4<f32>,
     // x = output_mode (0=SDR sRGB, 1=HDR10 PQ, 2=Linear BT2020), y/z/w = is_poly_only[0..3]
     mode_and_poly_flags: vec4<f32>,
@@ -141,10 +141,9 @@ fn eval_mmr(mmr_meta: vec4<f32>, c: array<vec4<f32>, 6>, yuv: vec3<f32>) -> f32 
     return clamp(sum, 0.0, 1.0);
 }
 
-fn bt2390_eetf(e: f32, src_min: f32, src_max: f32, dst_max: f32) -> f32 {
-    let span = max(src_max - src_min, 1e-5);
-    let e1 = clamp((e - src_min) / span, 0.0, 1.0);
-    let max_lum = clamp((dst_max - src_min) / span, 0.0, 1.0);
+fn bt2390_eetf(e: f32, src_min: f32, inv_span: f32, span: f32, dst_max: f32) -> f32 {
+    let e1 = clamp((e - src_min) * inv_span, 0.0, 1.0);
+    let max_lum = clamp((dst_max - src_min) * inv_span, 0.0, 1.0);
     if (max_lum >= 1.0) { return clamp(e, 0.0, dst_max); }
     let ks = 1.5 * max_lum - 0.5;
     var e2 = e1;
@@ -205,13 +204,19 @@ fn fs_main(@location(0) uv_coord: vec2<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(lin2020, 1.0);
     }
 
-    let max_c = max(max(lin2020.r, lin2020.g), lin2020.b);
-    var mapped = vec3<f32>(0.0);
-    if (max_c > 1e-7) {
-        let e_in = pq_oetf_scalar(max_c);
-        let e_out = bt2390_eetf(e_in, u.tone_params.x, u.tone_params.y, u.tone_params.z);
-        let y_out = pq_eotf_scalar(e_out);
-        mapped = max(lin2020 * (y_out / max_c), vec3<f32>(0.0));
+    var mapped = lin2020;
+    // Skip BT.2390 (saves 4 transcendental pow() ops/pixel) whenever scene peak fits display peak
+    if (u.tone_params.y > u.tone_params.z) {
+        let max_c = max(max(lin2020.r, lin2020.g), lin2020.b);
+        if (max_c > 1e-7) {
+            let e_in = pq_oetf_scalar(max_c);
+            let span = max(u.tone_params.y - u.tone_params.x, 1e-5);
+            let e_out = bt2390_eetf(e_in, u.tone_params.x, u.tone_params.w, span, u.tone_params.z);
+            let y_out = pq_eotf_scalar(e_out);
+            mapped = max(lin2020 * (y_out / max_c), vec3<f32>(0.0));
+        } else {
+            mapped = vec3<f32>(0.0);
+        }
     }
 
     if (u.mode_and_poly_flags.x > 0.5) {
@@ -223,12 +228,11 @@ fn fs_main(@location(0) uv_coord: vec2<f32>) -> @location(0) vec4<f32> {
         );
     }
 
-    // tone_params.w stores precomputed (10000.0 / max(peak_nits, 80.0)) to avoid per-pixel division
-    let sdr2020 = mapped * u.tone_params.w;
+    // sdr_scale (10000.0 / max(peak_nits, 80.0)) is pre-folded into bt2020_to_bt709 on CPU
     let lin709 = vec3<f32>(
-        dot(u.bt2020_to_bt709_0.xyz, sdr2020),
-        dot(u.bt2020_to_bt709_1.xyz, sdr2020),
-        dot(u.bt2020_to_bt709_2.xyz, sdr2020),
+        dot(u.bt2020_to_bt709_0.xyz, mapped),
+        dot(u.bt2020_to_bt709_1.xyz, mapped),
+        dot(u.bt2020_to_bt709_2.xyz, mapped),
     );
     return vec4<f32>(linear_to_srgb(lin709), 1.0);
 }
@@ -252,22 +256,42 @@ impl DoviGpuUniforms {
     /// Build a GPU uniform buffer for one frame from `Reshaper` + `ColorParams` + `OutputTarget`
     /// with zero heap allocations.
     pub fn build(reshaper: &Reshaper, color: &ColorParams, target: OutputTarget) -> Self {
+        let (mode_id, peak_nits) = match target {
+            OutputTarget::SdrBt709 { peak_nits } => (0.0f32, peak_nits),
+            OutputTarget::Hdr10Bt2020 { peak_nits } => (1.0f32, peak_nits),
+            OutputTarget::LinearBt2020 => (2.0f32, 10_000.0),
+        };
+        let dst_max_pq = nits_to_pq(peak_nits) as f32;
+        let sdr_scale = 10_000.0 / peak_nits.max(80.0);
+        Self::build_precomputed(reshaper, color, mode_id, dst_max_pq, sdr_scale)
+    }
+
+    /// Zero-allocation builder accepting precomputed `(mode_id, dst_max_pq, sdr_scale)` to
+    /// eliminate repeated `powf` evaluations when `OutputTarget` is unchanged across frames.
+    pub fn build_precomputed(
+        reshaper: &Reshaper,
+        color: &ColorParams,
+        mode_id: f32,
+        dst_max_pq: f32,
+        sdr_scale: f64,
+    ) -> Self {
         let mut f = [0.0f32; DOVI_UNIFORM_FLOATS];
         let mut idx = 0usize;
 
-        let mut push_mat3 = |m: [[f64; 3]; 3]| {
+        let mut push_mat3 = |m: [[f64; 3]; 3], scale: f64| {
             for row in m {
-                f[idx] = row[0] as f32;
-                f[idx + 1] = row[1] as f32;
-                f[idx + 2] = row[2] as f32;
+                f[idx] = (row[0] * scale) as f32;
+                f[idx + 1] = (row[1] * scale) as f32;
+                f[idx + 2] = (row[2] * scale) as f32;
                 f[idx + 3] = 0.0;
                 idx += 4;
             }
         };
 
-        push_mat3(color.ycc_to_rgb);
-        push_mat3(color.lms_to_bt2020);
-        push_mat3(BT2020_TO_BT709);
+        push_mat3(color.ycc_to_rgb, 1.0);
+        push_mat3(color.lms_to_bt2020, 1.0);
+        // Pre-fold SDR luminance scale into BT.2020->BT.709 matrix to save a per-pixel vec3 mul
+        push_mat3(BT2020_TO_BT709, sdr_scale);
 
         f[idx] = color.ycc_offset[0] as f32;
         f[idx + 1] = color.ycc_offset[1] as f32;
@@ -275,18 +299,11 @@ impl DoviGpuUniforms {
         f[idx + 3] = color.signal_color_space as f32;
         idx += 4;
 
-        let (mode_id, peak_nits) = match target {
-            OutputTarget::SdrBt709 { peak_nits } => (0.0f32, peak_nits),
-            OutputTarget::Hdr10Bt2020 { peak_nits } => (1.0f32, peak_nits),
-            OutputTarget::LinearBt2020 => (2.0f32, 10_000.0),
-        };
-        let dst_max_pq = nits_to_pq(peak_nits);
-        let sdr_scale = (10_000.0 / peak_nits.max(80.0)) as f32;
-
+        let span = (color.scene_max_pq - color.scene_min_pq).max(1e-5);
         f[idx] = color.scene_min_pq as f32;
         f[idx + 1] = color.scene_max_pq as f32;
-        f[idx + 2] = dst_max_pq as f32;
-        f[idx + 3] = sdr_scale;
+        f[idx + 2] = dst_max_pq;
+        f[idx + 3] = (1.0 / span) as f32;
         idx += 4;
 
         f[idx] = mode_id;
@@ -304,14 +321,12 @@ impl DoviGpuUniforms {
         // Pack first MMR segment for Cb (1) and Cr (2)
         for cmp in [1usize, 2usize] {
             let mmr = reshaper.mapping().components[cmp]
-                .curves
+                .curves()
                 .iter()
                 .find_map(|c| match c {
                     MappingCurve::Mmr {
-                        order,
-                        constant,
-                        coeffs,
-                    } => Some((*order, *constant, coeffs.as_slice())),
+                        order, constant, ..
+                    } => Some((*order, *constant, c.mmr_coeffs())),
                     _ => None,
                 });
             if let Some((order, constant, coeffs)) = mmr {
@@ -342,32 +357,33 @@ impl DoviGpuUniforms {
         let mut f = [0.0f32; DOVI_UNIFORM_FLOATS];
         let mut idx = 0usize;
         let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let mut push_mat3 = |m: [[f64; 3]; 3]| {
-            for row in m {
-                f[idx] = row[0] as f32;
-                f[idx + 1] = row[1] as f32;
-                f[idx + 2] = row[2] as f32;
-                idx += 4;
-            }
-        };
-        push_mat3(identity);
-        push_mat3(identity);
-        push_mat3(BT2020_TO_BT709);
-
-        f[idx + 1] = 0.5;
-        f[idx + 2] = 0.5;
-        idx += 4;
-
         let (mode_id, peak_nits) = match target {
             OutputTarget::SdrBt709 { peak_nits } => (0.0f32, peak_nits),
             OutputTarget::Hdr10Bt2020 { peak_nits } => (1.0f32, peak_nits),
             OutputTarget::LinearBt2020 => (2.0f32, 10_000.0),
         };
+        let sdr_scale = 10_000.0 / peak_nits.max(80.0);
+        let mut push_mat3 = |m: [[f64; 3]; 3], scale: f64| {
+            for row in m {
+                f[idx] = (row[0] * scale) as f32;
+                f[idx + 1] = (row[1] * scale) as f32;
+                f[idx + 2] = (row[2] * scale) as f32;
+                idx += 4;
+            }
+        };
+        push_mat3(identity, 1.0);
+        push_mat3(identity, 1.0);
+        push_mat3(BT2020_TO_BT709, sdr_scale);
+
+        f[idx + 1] = 0.5;
+        f[idx + 2] = 0.5;
+        idx += 4;
+
+        let src_max_pq = nits_to_pq(1000.0);
         let dst_max_pq = nits_to_pq(peak_nits);
-        let sdr_scale = (10_000.0 / peak_nits.max(80.0)) as f32;
-        f[idx + 1] = nits_to_pq(1000.0) as f32;
+        f[idx + 1] = src_max_pq as f32;
         f[idx + 2] = dst_max_pq as f32;
-        f[idx + 3] = sdr_scale;
+        f[idx + 3] = (1.0 / src_max_pq.max(1e-5)) as f32;
         idx += 4;
 
         f[idx] = mode_id;

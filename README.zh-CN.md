@@ -154,9 +154,10 @@ pub fn prepare_frame_uniforms(mp4_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::
 | --- | --- |
 | 驻留帧 RPU 解析与 MPEG-2 CRC-32 校验通过率 | 97 / 97（100%） |
 | Profile 5 中性灰无彩偏误差（`|R - G|`、`|G - B|`） | `< 1e-4`（线性 BT.2020）、`< 1e-3`（SDR BT.709）、GPU vs CPU `< 0.015` |
-| CPU 元数据管线吞吐（Slicing-by-4 CRC-32 + 64-bit BitReader + 零分配 Uniform） | **2.8 µs/帧**（单线程 **351,435 帧/秒**，`--release`） |
-| 操作系统硬件 HEVC 10-bit 解码（Windows Media Foundation D3D11VA P010，1920×1080） | **2.53 ms/帧**（**394.8 fps**） |
-| 实机 GPU 杜比视界渲染吞吐（RTX 4080 DX12，零拷贝 `R16Unorm+Rg16Unorm` P010） | **0.433 ms/帧**（**2,306.8 fps** 纯渲染；含 1080p RGBA8 回读 **1.75 ms/帧 / 571.4 fps**） |
+| CPU 元数据吞吐 — 完整解析路径（`push_rpu_nalu` + Slicing-by-8 CRC-32） | **1.88 µs/帧**（单线程 **531,871 帧/秒**，`--release`） |
+| CPU 元数据吞吐 — 零分配播放热路径（`ingest_rpu_nalu_fast`） | **1.05 µs/帧**（单线程 **949,096 帧/秒**，每帧 0 次堆分配） |
+| 操作系统硬件 HEVC 10-bit 解码（Windows D3D11VA P010 + 帧缓冲池，1920×1080） | **1.79 ms/帧**（**557.1 fps**） |
+| 实机 GPU 杜比视界渲染吞吐（RTX 4080 DX12，零拷贝 `R16Unorm+Rg16Unorm` P010） | **0.385 ms/帧**（**2,597.2 fps** 上传+渲染；**0.065 ms / 15,459 fps** 零 PCIe 拷贝纯着色器；**1.07 ms / 936.7 fps** 映射 RGBA8 回读） |
 | `baka-dovi-core` 与 `baka-dovi-container` 外部依赖数 | **0** |
 
 ## 开发

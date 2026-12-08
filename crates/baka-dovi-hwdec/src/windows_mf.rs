@@ -152,10 +152,12 @@ pub struct WindowsMfHevcDecoder {
     output_is_p010: bool,
     output_stride_bytes: usize,
     mft_provides_samples: bool,
+    output_cb_size: usize,
     hardware_accelerated: bool,
     backend_label: String,
     sent_param_sets: bool,
     annexb_scratch: Vec<u8>,
+    frame_pool: Vec<P010Frame>,
 }
 
 impl WindowsMfHevcDecoder {
@@ -266,30 +268,25 @@ impl WindowsMfHevcDecoder {
             output_is_p010,
             output_stride_bytes: out_stride,
             mft_provides_samples,
+            output_cb_size: out_info.cbSize as usize,
             hardware_accelerated,
             backend_label,
             sent_param_sets: false,
             annexb_scratch: Vec::with_capacity(256 * 1024),
+            frame_pool: Vec::with_capacity(4),
         })
     }
 
     fn drain_available(&mut self) -> Result<Vec<P010Frame>> {
         let mut frames = Vec::new();
         loop {
-            let out_info = unsafe { self.mft.GetOutputStreamInfo(0) }
-                .map_err(|e| HwdecError::BackendFailure(format!("GetOutputStreamInfo: {e}")))?;
-            self.mft_provides_samples = (out_info.dwFlags
-                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
-                != 0;
-
             let allocated_sample = if self.mft_provides_samples {
                 None
             } else {
                 let sample: IMFSample = unsafe { MFCreateSample() }
                     .map_err(|e| HwdecError::BackendFailure(format!("MFCreateSample: {e}")))?;
                 let min_bytes =
-                    (self.width as usize * self.height as usize * 3).max(out_info.cbSize as usize);
+                    (self.width as usize * self.height as usize * 3).max(self.output_cb_size);
                 let buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(min_bytes as u32) }
                     .map_err(|e| {
                         HwdecError::BackendFailure(format!("MFCreateMemoryBuffer: {e}"))
@@ -328,6 +325,13 @@ impl WindowsMfHevcDecoder {
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     let (is_p010, w, h, stride) =
                         select_best_output_type(&self.mft, self.width, self.height)?;
+                    if let Ok(out_info) = unsafe { self.mft.GetOutputStreamInfo(0) } {
+                        self.mft_provides_samples = (out_info.dwFlags
+                            & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+                                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
+                            != 0;
+                        self.output_cb_size = out_info.cbSize as usize;
+                    }
                     self.output_is_p010 = is_p010;
                     self.width = w;
                     self.height = h;
@@ -383,6 +387,7 @@ impl WindowsMfHevcDecoder {
             let mut pitch: i32 = 0;
             if unsafe { buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() } && !scan0.is_null() {
                 let stride_bytes = pitch.unsigned_abs() as usize;
+                let pooled = self.frame_pool.pop();
                 let frame = unsafe {
                     copy_raw_planes_to_p010(
                         scan0,
@@ -393,6 +398,7 @@ impl WindowsMfHevcDecoder {
                         self.output_is_p010,
                         pts,
                         self.hardware_accelerated,
+                        pooled,
                     )
                 };
                 unsafe {
@@ -415,6 +421,7 @@ impl WindowsMfHevcDecoder {
         } else {
             width
         });
+        let pooled = self.frame_pool.pop();
         let frame = unsafe {
             copy_raw_planes_to_p010(
                 data_ptr,
@@ -425,6 +432,7 @@ impl WindowsMfHevcDecoder {
                 self.output_is_p010,
                 pts,
                 self.hardware_accelerated,
+                pooled,
             )
         };
         unsafe {
@@ -495,6 +503,7 @@ impl WindowsMfHevcDecoder {
         let is_p010 = fmt == DXGI_FORMAT_P010 || (fmt != DXGI_FORMAT_NV12 && self.output_is_p010);
         let vis_w = self.display_width.min(self.width).min(tex_w) as usize;
         let vis_h = self.display_height.min(self.height).min(tex_h) as usize;
+        let pooled = self.frame_pool.pop();
         let frame = unsafe {
             copy_raw_planes_to_p010(
                 mapped.pData as *const u8,
@@ -505,6 +514,7 @@ impl WindowsMfHevcDecoder {
                 is_p010,
                 pts,
                 true,
+                pooled,
             )
         };
 
@@ -593,6 +603,12 @@ impl HwHevcDecoder for WindowsMfHevcDecoder {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
         }
         self.drain_available()
+    }
+
+    fn recycle_frame(&mut self, frame: P010Frame) {
+        if self.frame_pool.len() < 8 {
+            self.frame_pool.push(frame);
+        }
     }
 }
 
@@ -792,12 +808,21 @@ unsafe fn copy_raw_planes_to_p010(
     is_p010: bool,
     pts: i64,
     hardware_accelerated: bool,
+    pooled: Option<P010Frame>,
 ) -> P010Frame {
     let uv_h = vis_h / 2;
     let y_count = vis_w * vis_h;
     let uv_count = vis_w * uv_h;
-    let mut y_plane = vec![0u16; y_count];
-    let mut uv_plane = vec![0u16; uv_count];
+
+    let (mut y_plane, mut uv_plane) = if let Some(mut f) = pooled {
+        f.y_plane.clear();
+        f.uv_plane.clear();
+        f.y_plane.reserve(y_count);
+        f.uv_plane.reserve(uv_count);
+        (f.y_plane, f.uv_plane)
+    } else {
+        (Vec::with_capacity(y_count), Vec::with_capacity(uv_count))
+    };
 
     if is_p010 {
         let row_bytes = vis_w * 2;
@@ -806,11 +831,13 @@ unsafe fn copy_raw_planes_to_p010(
             if stride_bytes == row_bytes {
                 unsafe {
                     ptr::copy_nonoverlapping(base, y_plane.as_mut_ptr() as *mut u8, y_count * 2);
+                    y_plane.set_len(y_count);
                     ptr::copy_nonoverlapping(
                         base.add(plane_h * stride_bytes),
                         uv_plane.as_mut_ptr() as *mut u8,
                         uv_count * 2,
                     );
+                    uv_plane.set_len(uv_count);
                 }
             } else {
                 for r in 0..vis_h {
@@ -822,6 +849,7 @@ unsafe fn copy_raw_planes_to_p010(
                         );
                     }
                 }
+                unsafe { y_plane.set_len(y_count) };
                 let uv_base = unsafe { base.add(plane_h * stride_bytes) };
                 for r in 0..uv_h {
                     unsafe {
@@ -832,10 +860,13 @@ unsafe fn copy_raw_planes_to_p010(
                         );
                     }
                 }
+                unsafe { uv_plane.set_len(uv_count) };
             }
         }
         #[cfg(not(target_endian = "little"))]
         {
+            y_plane.resize(y_count, 0);
+            uv_plane.resize(uv_count, 0);
             for r in 0..vis_h {
                 let row =
                     unsafe { std::slice::from_raw_parts(base.add(r * stride_bytes), row_bytes) };
@@ -854,6 +885,8 @@ unsafe fn copy_raw_planes_to_p010(
         }
     } else {
         // NV12 8-bit fallback -> expand to P010 top bits (u8 << 8)
+        y_plane.resize(y_count, 0);
+        uv_plane.resize(uv_count, 0);
         for r in 0..vis_h {
             let row = unsafe { std::slice::from_raw_parts(base.add(r * stride_bytes), vis_w) };
             let dst = &mut y_plane[r * vis_w..(r + 1) * vis_w];

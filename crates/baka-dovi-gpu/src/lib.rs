@@ -107,6 +107,8 @@ pub struct DoviGpuRenderer {
     // Reusable scratch buffers for non-native R16Float fallback only
     fallback_y_bytes: Vec<u8>,
     fallback_uv_bytes: Vec<u8>,
+    // Track last uploaded uniform bytes to skip redundant queue.write_buffer on identical frames
+    last_uniforms_hash: Option<u64>,
 }
 
 impl DoviGpuRenderer {
@@ -306,6 +308,7 @@ impl DoviGpuRenderer {
             readback_padded_row: 0,
             fallback_y_bytes: Vec::new(),
             fallback_uv_bytes: Vec::new(),
+            last_uniforms_hash: None,
         }
     }
 
@@ -337,6 +340,145 @@ impl DoviGpuRenderer {
         self.upload_and_encode(frame, uniforms, target_view, &mut encoder)?;
         self.queue.submit(Some(encoder.finish()));
         Ok(())
+    }
+
+    /// Create a bind group for externally imported zero-copy GPU P010 textures
+    /// (for example DXGI shared textures, macOS `IOSurface`, or Linux DMA-BUF).
+    pub fn create_external_p010_bind_group(
+        &self,
+        view_y: &wgpu::TextureView,
+        view_uv: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("baka-dovi-external-p010-bg"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view_y),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(view_uv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    /// Render directly from an externally bound GPU P010 bind group (zero PCIe texture upload).
+    pub fn render_with_bind_group(
+        &mut self,
+        bind_group: &wgpu::BindGroup,
+        uniforms: &DoviGpuUniforms,
+        target_view: &wgpu::TextureView,
+    ) -> Result<()> {
+        self.upload_uniforms_if_changed(uniforms)?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("baka-dovi-ext-render-encoder"),
+            });
+        self.encode_render_pass_with(bind_group, target_view, &mut encoder);
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Execute the WGSL shader directly on already-resident GPU P010 textures (zero PCIe upload),
+    /// useful for measuring pure shader throughput or re-rendering with updated uniforms/target.
+    pub fn render_resident_offscreen(&mut self, uniforms: &DoviGpuUniforms) -> Result<()> {
+        if self.bind_group.is_none() || self.offscreen_view.is_none() {
+            return Err(GpuError::InvalidPlaneBuffer(
+                "no resident P010 textures uploaded yet",
+            ));
+        }
+        self.upload_uniforms_if_changed(uniforms)?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("baka-dovi-resident-encoder"),
+            });
+        let target_view = self.offscreen_view.as_ref().expect("offscreen view ready");
+        self.encode_render_pass(target_view, &mut encoder);
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Execute the full Dolby Vision WGSL pipeline on the GPU and invoke `f` directly on the
+    /// mapped staging buffer (`(mapped_bytes, padded_bytes_per_row)`) with zero extra 8 MB CPU copy.
+    pub fn render_to_rgba8_with<R>(
+        &mut self,
+        frame: &P010FrameView<'_>,
+        uniforms: &DoviGpuUniforms,
+        f: impl FnOnce(&[u8], u32) -> R,
+    ) -> Result<R> {
+        if frame.width == 0
+            || frame.height == 0
+            || !frame.width.is_multiple_of(2)
+            || !frame.height.is_multiple_of(2)
+        {
+            return Err(GpuError::InvalidDimensions(frame.width, frame.height));
+        }
+
+        self.ensure_offscreen_resources(frame.width, frame.height);
+        self.upload_inputs(frame, uniforms)?;
+
+        let target_tex = self.offscreen_tex.as_ref().expect("offscreen tex ready");
+        let target_view = self.offscreen_view.as_ref().expect("offscreen view ready");
+        let readback_buf = self.readback_buf.as_ref().expect("readback buf ready");
+        let padded_bytes_per_row = self.readback_padded_row;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("baka-dovi-offscreen-encoder"),
+            });
+        self.encode_render_pass(target_view, &mut encoder);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: target_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: readback_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(frame.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: frame.width,
+                height: frame.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| GpuError::ReadbackFailed(e.to_string()))?
+            .map_err(|e| GpuError::ReadbackFailed(e.to_string()))?;
+
+        let mapped = slice.get_mapped_range();
+        let ret = f(&mapped, padded_bytes_per_row);
+        drop(mapped);
+        readback_buf.unmap();
+        Ok(ret)
     }
 
     /// Execute the full Dolby Vision WGSL pipeline on the GPU into cached offscreen VRAM
@@ -527,6 +669,32 @@ impl DoviGpuRenderer {
         Ok(())
     }
 
+    fn upload_uniforms_if_changed(&mut self, uniforms: &DoviGpuUniforms) -> Result<()> {
+        #[cfg(target_endian = "little")]
+        let uniform_bytes: &[u8] = bytemuck::cast_slice(&uniforms.floats);
+        #[cfg(not(target_endian = "little"))]
+        let uniform_arr = uniforms.to_le_bytes_array();
+        #[cfg(not(target_endian = "little"))]
+        let uniform_bytes: &[u8] = &uniform_arr;
+
+        if uniform_bytes.len() as u64 != DOVI_UNIFORM_BYTES {
+            return Err(GpuError::InvalidUniformLength(uniform_bytes.len()));
+        }
+
+        // Fast FNV-1a 64-bit hash over 8-byte words to skip redundant uniform uploads
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for chunk in uniform_bytes.as_chunks::<8>().0 {
+            h ^= u64::from_ne_bytes(*chunk);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if self.last_uniforms_hash != Some(h) {
+            self.queue
+                .write_buffer(&self.uniform_buffer, 0, uniform_bytes);
+            self.last_uniforms_hash = Some(h);
+        }
+        Ok(())
+    }
+
     fn upload_inputs(
         &mut self,
         frame: &P010FrameView<'_>,
@@ -556,19 +724,7 @@ impl DoviGpuRenderer {
             ));
         }
 
-        // Zero-copy uniform upload directly from inline `[f32; 872]`
-        #[cfg(target_endian = "little")]
-        let uniform_bytes: &[u8] = bytemuck::cast_slice(&uniforms.floats);
-        #[cfg(not(target_endian = "little"))]
-        let uniform_arr = uniforms.to_le_bytes_array();
-        #[cfg(not(target_endian = "little"))]
-        let uniform_bytes: &[u8] = &uniform_arr;
-
-        if uniform_bytes.len() as u64 != DOVI_UNIFORM_BYTES {
-            return Err(GpuError::InvalidUniformLength(uniform_bytes.len()));
-        }
-        self.queue
-            .write_buffer(&self.uniform_buffer, 0, uniform_bytes);
+        self.upload_uniforms_if_changed(uniforms)?;
 
         self.ensure_source_textures(frame.width, frame.height);
 
@@ -689,6 +845,15 @@ impl DoviGpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
     ) {
         let bind_group = self.bind_group.as_ref().expect("bind group initialized");
+        self.encode_render_pass_with(bind_group, target_view, encoder);
+    }
+
+    fn encode_render_pass_with(
+        &self,
+        bind_group: &wgpu::BindGroup,
+        target_view: &wgpu::TextureView,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("baka-dovi-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

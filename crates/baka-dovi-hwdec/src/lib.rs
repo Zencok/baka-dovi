@@ -89,6 +89,10 @@ pub trait HwHevcDecoder {
 
     /// Drain remaining buffered frames at end-of-stream.
     fn flush(&mut self) -> Result<Vec<P010Frame>>;
+
+    /// Return a consumed [`P010Frame`] to the decoder's internal buffer pool so subsequent
+    /// decoded frames reuse physical memory without OS `VirtualAlloc`/`mmap` page faults.
+    fn recycle_frame(&mut self, _frame: P010Frame) {}
 }
 
 /// Probe native hardware HEVC 10-bit decoding capabilities on the current OS.

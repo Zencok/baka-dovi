@@ -186,6 +186,7 @@ pub fn probe() -> HwdecCapabilities {
 
 struct CallbackState {
     frames: Vec<P010Frame>,
+    frame_pool: Vec<P010Frame>,
     hardware_accelerated: bool,
 }
 
@@ -217,16 +218,21 @@ extern "C" fn vt_output_callback(
         if !y_ptr.is_null() && !uv_ptr.is_null() && width >= 2 && height >= 2 {
             let uv_h = height / 2;
             let row_bytes = width * 2;
-            let mut y_plane = vec![0u16; width * height];
-            let mut uv_plane = vec![0u16; width * uv_h];
+            let y_count = width * height;
+            let uv_count = width * uv_h;
+            let (mut y_plane, mut uv_plane) = if let Some(mut f) = state.frame_pool.pop() {
+                f.y_plane.clear();
+                f.uv_plane.clear();
+                f.y_plane.reserve(y_count);
+                f.uv_plane.reserve(uv_count);
+                (f.y_plane, f.uv_plane)
+            } else {
+                (Vec::with_capacity(y_count), Vec::with_capacity(uv_count))
+            };
             #[cfg(target_endian = "little")]
             {
                 if y_stride_bytes == row_bytes {
-                    ptr::copy_nonoverlapping(
-                        y_ptr,
-                        y_plane.as_mut_ptr() as *mut u8,
-                        width * height * 2,
-                    );
+                    ptr::copy_nonoverlapping(y_ptr, y_plane.as_mut_ptr() as *mut u8, y_count * 2);
                 } else {
                     for r in 0..height {
                         ptr::copy_nonoverlapping(
@@ -236,11 +242,12 @@ extern "C" fn vt_output_callback(
                         );
                     }
                 }
+                y_plane.set_len(y_count);
                 if uv_stride_bytes == row_bytes {
                     ptr::copy_nonoverlapping(
                         uv_ptr,
                         uv_plane.as_mut_ptr() as *mut u8,
-                        width * uv_h * 2,
+                        uv_count * 2,
                     );
                 } else {
                     for r in 0..uv_h {
@@ -251,9 +258,12 @@ extern "C" fn vt_output_callback(
                         );
                     }
                 }
+                uv_plane.set_len(uv_count);
             }
             #[cfg(not(target_endian = "little"))]
             {
+                y_plane.resize(y_count, 0);
+                uv_plane.resize(uv_count, 0);
                 for r in 0..height {
                     let row = std::slice::from_raw_parts(y_ptr.add(r * y_stride_bytes), row_bytes);
                     for (c, pair) in row.as_chunks::<2>().0.iter().enumerate() {
@@ -320,6 +330,7 @@ impl MacosVtHevcDecoder {
         let hw = unsafe { VTIsHardwareDecodeSupported(u32::from_be_bytes(*b"hvc1")) };
         let mut callback_state = Box::new(CallbackState {
             frames: Vec::new(),
+            frame_pool: Vec::with_capacity(4),
             hardware_accelerated: hw,
         });
 
@@ -524,6 +535,12 @@ impl HwHevcDecoder for MacosVtHevcDecoder {
             let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
         }
         Ok(std::mem::take(&mut self.callback_state.frames))
+    }
+
+    fn recycle_frame(&mut self, frame: P010Frame) {
+        if self.callback_state.frame_pool.len() < 8 {
+            self.callback_state.frame_pool.push(frame);
+        }
     }
 }
 

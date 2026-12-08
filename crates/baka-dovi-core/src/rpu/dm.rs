@@ -1,7 +1,7 @@
 //! Dolby Vision Display Management metadata (`vdr_dm_data`), including
 //! color conversion matrices and DM v1 / v2.x extension blocks (L1, L2, L5, L6, L8, L9, L11).
 
-use crate::{Result, bitreader::BitReader};
+use crate::{Result, bitreader::BitReader, color::ColorParams};
 
 /// Level 1 dynamic scene luminance metadata (12-bit PQ codes in `[0, 4095]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +175,130 @@ impl VdrDmData {
         })
     }
 
+    /// Zero-allocation fast-path DM parser for real-time playback: extracts color matrices
+    /// and Level 1 scene brightness directly into [`ColorParams`] without allocating a `Vec`.
+    pub fn parse_color_params_only(
+        r: &mut BitReader<'_>,
+        payload_bit_limit: usize,
+    ) -> Result<ColorParams> {
+        let _affected = r.read_ue()?;
+        let _current = r.read_ue()?;
+        let _scene_refresh = r.read_ue()?;
+
+        let mut ycc_to_rgb_coef = [0i16; 9];
+        for slot in &mut ycc_to_rgb_coef {
+            *slot = r.read_i64(16)? as i16;
+        }
+        let mut ycc_to_rgb_offset = [0u32; 3];
+        for slot in &mut ycc_to_rgb_offset {
+            *slot = r.read_u32(32)?;
+        }
+        let mut rgb_to_lms_coef = [0i16; 9];
+        for slot in &mut rgb_to_lms_coef {
+            *slot = r.read_i64(16)? as i16;
+        }
+
+        // Skip signal_eotf(16) + param0(16) + param1(16) + param2(32) + signal_bit_depth(5) = 85 bits
+        r.skip(85)?;
+        let signal_color_space = r.read_u8(2)?;
+        // Skip signal_chroma_format(2) + signal_full_range_flag(2) = 4 bits
+        r.skip(4)?;
+        let source_min_pq = r.read_u16(12)?;
+        let source_max_pq = r.read_u16(12)?;
+        // Skip source_diagonal(10)
+        r.skip(10)?;
+
+        let mut l1: Option<ExtLevel1> = None;
+        // Scan DM v1 extension blocks to grab Level 1 (usually ext[0]); stop as soon as found.
+        if r.bits_read() < payload_bit_limit {
+            let num_ext_blocks = r.read_ue()? as usize;
+            if num_ext_blocks > 0 {
+                r.align_to_byte()?;
+                for _ in 0..num_ext_blocks {
+                    if r.bits_read() >= payload_bit_limit {
+                        break;
+                    }
+                    let ext_len_bytes = r.read_ue()? as usize;
+                    let level = r.read_u8(8)?;
+                    let block_total_bits = ext_len_bytes.saturating_mul(8);
+                    if r.bits_read() + block_total_bits > payload_bit_limit {
+                        break;
+                    }
+                    if level == 1 && ext_len_bytes >= 5 {
+                        let min_pq = r.read_u16(12)?;
+                        let max_pq = r.read_u16(12)?;
+                        let avg_pq = r.read_u16(12)?;
+                        l1 = Some(ExtLevel1 {
+                            min_pq,
+                            max_pq,
+                            avg_pq,
+                        });
+                        break;
+                    }
+                    r.skip(block_total_bits)?;
+                }
+            }
+        }
+
+        let s_ycc = 1.0 / 8192.0;
+        let ycc_mat = [
+            [
+                ycc_to_rgb_coef[0] as f64 * s_ycc,
+                ycc_to_rgb_coef[1] as f64 * s_ycc,
+                ycc_to_rgb_coef[2] as f64 * s_ycc,
+            ],
+            [
+                ycc_to_rgb_coef[3] as f64 * s_ycc,
+                ycc_to_rgb_coef[4] as f64 * s_ycc,
+                ycc_to_rgb_coef[5] as f64 * s_ycc,
+            ],
+            [
+                ycc_to_rgb_coef[6] as f64 * s_ycc,
+                ycc_to_rgb_coef[7] as f64 * s_ycc,
+                ycc_to_rgb_coef[8] as f64 * s_ycc,
+            ],
+        ];
+        let s_off = 1.0 / 268_435_456.0;
+        let ycc_off = [
+            ycc_to_rgb_offset[0] as f64 * s_off,
+            ycc_to_rgb_offset[1] as f64 * s_off,
+            ycc_to_rgb_offset[2] as f64 * s_off,
+        ];
+        let s_lms = 1.0 / 16384.0;
+        let r2l_mat = [
+            [
+                rgb_to_lms_coef[0] as f64 * s_lms,
+                rgb_to_lms_coef[1] as f64 * s_lms,
+                rgb_to_lms_coef[2] as f64 * s_lms,
+            ],
+            [
+                rgb_to_lms_coef[3] as f64 * s_lms,
+                rgb_to_lms_coef[4] as f64 * s_lms,
+                rgb_to_lms_coef[5] as f64 * s_lms,
+            ],
+            [
+                rgb_to_lms_coef[6] as f64 * s_lms,
+                rgb_to_lms_coef[7] as f64 * s_lms,
+                rgb_to_lms_coef[8] as f64 * s_lms,
+            ],
+        ];
+        let (min_pq12, max_pq12, avg_pq12) = if let Some(l) = l1 {
+            (l.min_pq, l.max_pq, l.avg_pq)
+        } else {
+            (source_min_pq, source_max_pq, 2048)
+        };
+
+        Ok(ColorParams::from_raw_fields(
+            signal_color_space,
+            ycc_mat,
+            ycc_off,
+            r2l_mat,
+            min_pq12,
+            max_pq12,
+            avg_pq12,
+        ))
+    }
+
     pub fn parse(r: &mut BitReader<'_>, payload_bit_limit: usize) -> Result<Self> {
         let affected_dm_metadata_id = r.read_ue()?;
         let current_dm_metadata_id = r.read_ue()?;
@@ -205,7 +329,7 @@ impl VdrDmData {
         let source_max_pq = r.read_u16(12)?;
         let source_diagonal = r.read_u16(10)?;
 
-        let mut ext_blocks = Vec::new();
+        let mut ext_blocks = Vec::with_capacity(16);
 
         // Parse DM v1 extension blocks (and optional CMv4.0 DM v2.x group if present before CRC)
         for group in 0..2 {
