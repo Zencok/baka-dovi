@@ -1,0 +1,11 @@
+[package]
+name = "baka-dovi-container"
+description = "Zero-dependency pure-Rust MP4/fMP4 Dolby Vision demuxer and NAL_UNSPEC62 RPU extractor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+baka-dovi-core = { path = "../baka-dovi-core" }

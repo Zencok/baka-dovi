@@ -1,0 +1,10 @@
+[package]
+name = "baka-dovi-core"
+description = "Pure-Rust Dolby Vision RPU parser, Profile 5/8 reshaping engine, BT.2390 tone mapper, and WGSL GPU pipeline."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

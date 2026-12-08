@@ -1,0 +1,16 @@
+[package]
+name = "baka-dovi-cli"
+description = "CLI for inspecting, extracting, benchmarking, and generating GPU shaders for Dolby Vision streams."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "baka-dovi"
+path = "src/main.rs"
+
+[dependencies]
+baka-dovi-core = { path = "../baka-dovi-core" }
+baka-dovi-container = { path = "../baka-dovi-container" }

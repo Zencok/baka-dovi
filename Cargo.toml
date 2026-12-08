@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/baka-dovi-core",
+    "crates/baka-dovi-container",
+    "crates/baka-dovi-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Zencok/baka-dovi"
+
+[profile.release]
+debug = true
+lto = "thin"
+codegen-units = 1

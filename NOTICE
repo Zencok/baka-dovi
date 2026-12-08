@@ -1,0 +1,18 @@
+baka-dovi
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Clean-room pure-Rust implementation of Dolby Vision RPU bitstream parsing,
+Profile 5 IPTPQc2 & Profile 8 reshaping, SMPTE ST 2084 PQ / ITU-R BT.2390
+tone mapping, and WGSL GPU rendering based on public standards and
+specifications:
+
+- ISO/IEC 14496-12 (ISO Base Media File Format) & ISO/IEC 14496-15 (HEVC)
+- ETSI GS CCM 001 / ETSI TS 103 572 (Dolby Vision Streams & RPU Syntax)
+- SMPTE ST 2084 (PQ Electro-Optical Transfer Function)
+- ITU-R BT.2020, ITU-R BT.2100, ITU-R BT.709, and ITU-R BT.2390 (EETF)
+
+Dolby and Dolby Vision are registered trademarks of Dolby Laboratories.
+This project is an independent open-source implementation and is not
+affiliated with or endorsed by Dolby Laboratories.
+
+Distributed under GPL-3.0-or-later. The full license text is provided in LICENSE.
