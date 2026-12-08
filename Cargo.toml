@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/baka-dovi-core",
     "crates/baka-dovi-container",
+    "crates/baka-dovi-gpu",
+    "crates/baka-dovi-hwdec",
     "crates/baka-dovi-cli",
 ]
 

@@ -3,9 +3,15 @@
 
 #![forbid(unsafe_code)]
 
+mod png;
+
 use baka_dovi_container::DoviTrack;
-use baka_dovi_core::{DOVI_RENDER_WGSL, DoviPipeline, MappingCurve, OutputTarget, pq12_to_nits};
-use std::{env, fs, path::Path, process, time::Instant};
+use baka_dovi_core::{
+    DOVI_RENDER_WGSL, DoviGpuUniforms, DoviPipeline, MappingCurve, OutputTarget, pq12_to_nits,
+};
+use baka_dovi_gpu::{DoviGpuRenderer, P010FrameView};
+use baka_dovi_hwdec::{HevcDecoderConfig, open_native_hevc_decoder, probe_capabilities};
+use std::{collections::HashMap, env, fs, path::Path, process, time::Instant};
 
 fn usage() {
     eprintln!(
@@ -15,6 +21,9 @@ fn usage() {
          \x20 baka-dovi rpu <input.mp4> [limit]           Parse & CRC-verify RPU frames\n\
          \x20 baka-dovi extract-rpu <input.mp4> <out.bin> Extract Annex-B NAL_UNSPEC62 RPU stream\n\
          \x20 baka-dovi eval <input.mp4> [sdr|hdr10]      Evaluate reshaping + BT.2390 color on sample pixels\n\
+         \x20 baka-dovi gpu-info                          Probe wgpu GPU adapter & OS native HEVC hwdec\n\
+         \x20 baka-dovi render <in.mp4> <out.png> [n] [sdr|hdr10|raw]\n\
+         \x20                                             Hardware-decode HEVC P010 + GPU render frame #n to PNG\n\
          \x20 baka-dovi shader-dump [output.wgsl]         Emit production wgpu WGSL Dolby Vision shader\n\
          \x20 baka-dovi bench <input.mp4> [iterations]    Benchmark RPU parsing + GPU uniform packing",
         env!("CARGO_PKG_VERSION")
@@ -41,6 +50,15 @@ fn main() {
         "eval" => cmd_eval(
             args.get(2).map(String::as_str),
             args.get(3).map(String::as_str),
+        ),
+        "gpu-info" => cmd_gpu_info(),
+        "render" => cmd_render(
+            args.get(2).map(String::as_str),
+            args.get(3).map(String::as_str),
+            args.get(4)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0),
+            args.get(5).map(String::as_str),
         ),
         "shader-dump" => cmd_shader_dump(args.get(2).map(String::as_str)),
         "bench" => cmd_bench(
@@ -366,6 +384,167 @@ fn cmd_bench(input: Option<&str>, iterations: usize) -> Result<(), String> {
         elapsed.as_secs_f64() * 1000.0,
         us_per_frame,
         fps
+    );
+    Ok(())
+}
+
+fn cmd_gpu_info() -> Result<(), String> {
+    let hw = probe_capabilities();
+    println!("OS Hardware HEVC Decoder:");
+    println!("  Platform:       {}", hw.platform);
+    println!("  Backend:        {}", hw.backend);
+    println!("  HW Accel Ready: {}", hw.hardware_available);
+    println!("  Detail:         {}", hw.detail);
+
+    println!("\nwgpu GPU Renderer:");
+    match DoviGpuRenderer::new_headless(wgpu::TextureFormat::Rgba8Unorm) {
+        Ok(renderer) => {
+            let info = renderer.adapter_info();
+            println!("  Adapter:        {}", info.name);
+            println!("  Backend:        {}", info.backend);
+            println!("  Device Type:    {}", info.device_type);
+            println!(
+                "  Native P010:    {} (R16Unorm+Rg16Unorm)",
+                info.native_p010_unorm
+            );
+        }
+        Err(err) => {
+            println!("  Status:         unavailable ({err})");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_render(
+    input: Option<&str>,
+    output: Option<&str>,
+    frame_index: usize,
+    mode: Option<&str>,
+) -> Result<(), String> {
+    let in_path = input.ok_or("missing <input.mp4>")?;
+    let out_path = output.ok_or("missing <output.png>")?;
+    let mode_str = mode.unwrap_or("sdr");
+    let target = match mode_str {
+        "hdr10" => OutputTarget::Hdr10Bt2020 { peak_nits: 1000.0 },
+        "linear" => OutputTarget::LinearBt2020,
+        _ => OutputTarget::SdrBt709 { peak_nits: 203.0 },
+    };
+
+    let bytes = fs::read(in_path).map_err(|e| format!("failed to read {in_path}: {e}"))?;
+    let track = DoviTrack::parse(&bytes).map_err(|e| e.to_string())?;
+    let resident = track.resident_sample_count(&bytes);
+    if resident == 0 {
+        return Err("MP4 contains no resident video samples".into());
+    }
+    if frame_index >= resident {
+        return Err(format!(
+            "requested frame #{frame_index} exceeds {resident} resident samples"
+        ));
+    }
+
+    let full_range = track
+        .dovi_config
+        .map(|c| c.dv_profile == 5)
+        .unwrap_or(false);
+
+    let mut decoder = open_native_hevc_decoder(HevcDecoderConfig {
+        width: u32::from(track.width),
+        height: u32::from(track.height),
+        hvcc: track.hvcc_bytes.clone(),
+        nal_length_size: track.nal_length_size as u8,
+        full_range,
+    })
+    .map_err(|e| e.to_string())?;
+
+    let mut rpu_by_pts: HashMap<i64, Vec<u8>> = HashMap::new();
+    let mut rpu_in_order: Vec<Vec<u8>> = Vec::new();
+    let mut decoded_frames = Vec::new();
+
+    let t_decode = Instant::now();
+    for sample in track.samples.iter().take(resident) {
+        let pts_i64 = sample.pts as i64;
+        if let Some(raw_rpu) = track.extract_sample_rpus(&bytes, sample).first() {
+            rpu_by_pts.insert(pts_i64, raw_rpu.to_vec());
+            rpu_in_order.push(raw_rpu.to_vec());
+        }
+        if let Some(sample_bytes) = track.sample_bytes(&bytes, sample) {
+            let mut frames = decoder
+                .push_access_unit(sample_bytes, pts_i64)
+                .map_err(|e| e.to_string())?;
+            decoded_frames.append(&mut frames);
+            if decoded_frames.len() > frame_index {
+                break;
+            }
+        }
+    }
+    if decoded_frames.len() <= frame_index {
+        let mut flushed = decoder.flush().map_err(|e| e.to_string())?;
+        decoded_frames.append(&mut flushed);
+    }
+    let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+
+    let frame = decoded_frames.get(frame_index).ok_or_else(|| {
+        format!(
+            "decoder yielded only {} frame(s); cannot render frame #{frame_index}",
+            decoded_frames.len()
+        )
+    })?;
+
+    let mut pipeline = DoviPipeline::new();
+    let uniforms = if mode_str == "raw" {
+        DoviGpuUniforms::raw_ycbcr_bypass(target)
+    } else {
+        let raw_rpu = rpu_by_pts
+            .get(&frame.pts)
+            .or_else(|| rpu_in_order.get(frame_index))
+            .or_else(|| rpu_in_order.last())
+            .ok_or("no Dolby Vision RPU found for target frame")?;
+        let rpu = pipeline.push_rpu_nalu(raw_rpu).map_err(|e| e.to_string())?;
+        println!(
+            "Matched RPU:      profile={} crc=0x{:08x} (verified={}) pts={}",
+            rpu.dovi_profile, rpu.crc32, rpu.crc32_verified, frame.pts
+        );
+        pipeline
+            .build_gpu_uniforms(target)
+            .ok_or("failed to build Dolby Vision GPU uniforms")?
+    };
+
+    let t_gpu = Instant::now();
+    let mut renderer = DoviGpuRenderer::new_headless(wgpu::TextureFormat::Rgba8Unorm)
+        .map_err(|e| e.to_string())?;
+    let view = P010FrameView {
+        width: frame.width,
+        height: frame.height,
+        y_plane: &frame.y_plane,
+        y_stride_px: frame.y_stride_px,
+        uv_plane: &frame.uv_plane,
+        uv_stride_px: frame.uv_stride_px,
+    };
+    let rgba = renderer
+        .render_to_rgba8(&view, &uniforms)
+        .map_err(|e| e.to_string())?;
+    let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+
+    let png_bytes = png::encode_rgba8_png(frame.width, frame.height, &rgba)?;
+    fs::write(out_path, &png_bytes).map_err(|e| format!("failed to write {out_path}: {e}"))?;
+
+    let gpu_info = renderer.adapter_info();
+    println!(
+        "HW HEVC Decoder:  {} (hw={})",
+        decoder.backend_name(),
+        decoder.is_hardware_accelerated()
+    );
+    println!(
+        "GPU Renderer:     {} ({}, native_p010={})",
+        gpu_info.name, gpu_info.backend, gpu_info.native_p010_unorm
+    );
+    println!(
+        "Decoded Frame:    #{} ({}x{}, {}-bit P010, decode {:.1} ms, GPU render+readback {:.1} ms)",
+        frame_index, frame.width, frame.height, frame.bit_depth, decode_ms, gpu_ms
+    );
+    println!(
+        "Saved PNG:        {out_path} ({} bytes, mode={mode_str})",
+        png_bytes.len()
     );
     Ok(())
 }

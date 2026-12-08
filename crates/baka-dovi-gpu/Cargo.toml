@@ -1,0 +1,13 @@
+[package]
+name = "baka-dovi-gpu"
+description = "Cross-platform wgpu (DX12 / Metal / Vulkan) GPU renderer for Dolby Vision P010 frames"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+
+[dependencies]
+baka-dovi-core = { path = "../baka-dovi-core" }
+pollster = "0.4"
+wgpu = "24"

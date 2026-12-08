@@ -17,6 +17,12 @@ baka-dovi extract-rpu <input.mp4> <output.rpu.bin>
 # Evaluate Profile 5/8 reshaping & BT.2390 color on test pixels (sdr | hdr10 | linear)
 baka-dovi eval <input.mp4> [sdr|hdr10|linear]
 
+# Probe wgpu GPU adapter & OS-native hardware HEVC 10-bit decoder
+baka-dovi gpu-info
+
+# Hardware-decode HEVC 10-bit P010 + GPU WGSL render frame #n to lossless PNG
+baka-dovi render <input.mp4> <output.png> [frame_index] [sdr|hdr10|raw]
+
 # Export the production wgpu WGSL Dolby Vision fragment shader
 baka-dovi shader-dump [output.wgsl]
 

@@ -37,6 +37,13 @@ baka-dovi extract-rpu input.mp4 output.rpu.bin
 baka-dovi eval input.mp4 sdr
 baka-dovi eval input.mp4 hdr10
 
+# Inspect GPU adapter & OS native hardware HEVC 10-bit decoder
+baka-dovi gpu-info
+
+# End-to-end hardware HEVC 10-bit decode + GPU WGSL Dolby Vision render to PNG
+baka-dovi render input.mp4 frame80_sdr.png 80 sdr
+baka-dovi render input.mp4 frame80_raw.png 80 raw
+
 # Emit the production wgpu WGSL fragment shader
 baka-dovi shader-dump dovi_render.wgsl
 
@@ -68,7 +75,9 @@ MP4 inputs may be complete local files or fast-start progressive prefixes (for e
 | --- | --- | --- | --- |
 | `baka-dovi-core` | RPU bitstream parser, CRC-32, Poly/MMR reshaper, IPTPQc2/PQ/BT.2390 color math, `DOVI_RENDER_WGSL` & std140 uniform packer | 0 | `#![forbid(unsafe_code)]` |
 | `baka-dovi-container` | Pure-Rust MP4/fMP4 Dolby Vision demuxer (`dvh1`/`dvhe`/`hev1`/`hvc1`, `dvcC`/`dvvC`, `hvcC`, companion audio) | `baka-dovi-core` | `#![forbid(unsafe_code)]` |
-| `baka-dovi-cli` | Diagnostic, RPU extraction, shader emission, and benchmarking CLI | workspace only | `#![forbid(unsafe_code)]` |
+| `baka-dovi-gpu` | Cross-platform `wgpu` (DX12 / Metal / Vulkan) GPU P010 renderer (`R16Unorm`+`Rg16Unorm`, automatic `R16Float` fallback) | `wgpu`, `pollster` | `#![forbid(unsafe_code)]` |
+| `baka-dovi-hwdec` | Cross-platform OS-native hardware HEVC 10-bit P010 decoder (Windows Media Foundation D3D11VA, macOS VideoToolbox, Linux VA-API/GStreamer) | OS-native only | platform FFI isolated |
+| `baka-dovi-cli` | Diagnostic, RPU extraction, GPU/hwdec probe, end-to-end hardware decode + GPU PNG render, shader dump, and benchmarking CLI | workspace | `#![forbid(unsafe_code)]` |
 
 ## Rust API
 
@@ -121,7 +130,7 @@ pub fn prepare_frame_uniforms(mp4_bytes: &[u8]) -> std::result::Result<Vec<u8>, 
 - **Color & tone mapping**: Full Profile 5 `IPTPQc2` decode (`ycc_to_rgb` inverse IPT + ST 2084 PQ EOTF + RPU inverse cross-talk `rgb_to_lms` + BT.2020 Hunt-Pointer-Estevez `LMS -> RGB`), Profile 8.1/7 BT.2020 YCbCr PQ decode, and ITU-R BT.2390 Hermite spline tone mapping driven by per-frame Level 1 metadata.
 - **GPU shader**: Complete zero-copy `DOVI_RENDER_WGSL` fragment shader for 10-bit P010 (`R16Unorm` + `Rg16Unorm`) textures.
 
-**Non-goals / boundaries**: `baka-dovi` does not decode HEVC video slices (use OS hardware decoders: Windows Media Foundation / Direct3D 11-12, macOS VideoToolbox, Linux VA-API/Vulkan Video), does not composite dual-layer Profile 7 FEL enhancement surfaces onto base-layer textures, and does not apply Dolby proprietary L2/L8 creative trim curves beyond standard L1 BT.2390 tone mapping.
+**Non-goals / boundaries**: `baka-dovi` delegates HEVC slice decoding to OS-native hardware decoders via `baka-dovi-hwdec` (Windows Media Foundation D3D11VA, macOS VideoToolbox, Linux VA-API/GStreamer) rather than bundling a software HEVC decoder, does not composite dual-layer Profile 7 FEL enhancement surfaces onto base-layer textures, and does not apply Dolby proprietary L2/L8 creative trim curves beyond standard L1 BT.2390 tone mapping.
 
 ## Integration
 
@@ -141,9 +150,10 @@ Verified against a real production **Dolby Vision Profile 5 (`dvh1.05.04`, 1920�
 | Metric | Measured result |
 | --- | --- |
 | Resident RPU frames verified (MPEG-2 CRC-32) | 97 / 97 (100%) |
-| Profile 5 neutral-grey achromatic deviation (`|R - G|`, `|G - B|`) | `< 1e-4` (linear BT.2020), `< 1e-3` (SDR BT.709) |
-| Full pipeline throughput (RPU parse + CRC-32 + 3×256 LUT + 3,488B GPU uniform pack) | **5.6 µs/frame** (**177,064 frames/sec**, single thread, `--release`) |
-| External crate dependencies | **0** |
+| Profile 5 neutral-grey achromatic deviation (`|R - G|`, `|G - B|`) | `< 1e-4` (linear BT.2020), `< 1e-3` (SDR BT.709), `< 0.015` GPU vs CPU |
+| CPU metadata throughput (RPU parse + CRC-32 + 3×256 LUT + 3,488B GPU uniform pack) | **5.6 µs/frame** (**177,064 frames/sec**, single thread, `--release`) |
+| End-to-end HW decode + GPU render (RTX 4080 DX12 `R16Unorm+Rg16Unorm` + Windows D3D11VA P010) | **1920×1080 10-bit P010**, green/magenta Profile 5 shift completely eliminated |
+| External crate dependencies in `baka-dovi-core` & `baka-dovi-container` | **0** |
 
 ## Development
 

@@ -48,6 +48,21 @@ struct DoviUniforms {
 @group(0) @binding(2) var tex_uv: texture_2d<f32>;
 @group(0) @binding(3) var tex_sampler: sampler;
 
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(i32(vid & 2u) * 2 - 1);
+    var out: VsOut;
+    out.pos = vec4<f32>(x, -y, 0.0, 1.0);
+    out.uv = vec2<f32>((x + 1.0) * 0.5, (y + 1.0) * 0.5);
+    return out;
+}
+
 const PQ_M1: f32 = 0.1593017578125;
 const PQ_M2: f32 = 78.84375;
 const PQ_C1: f32 = 0.8359375;
@@ -104,9 +119,9 @@ fn sample_lut_cr(x: f32) -> f32 {
     return mix(v0, v1, t);
 }
 
-fn eval_mmr(meta: vec4<f32>, c: array<vec4<f32>, 6>, yuv: vec3<f32>) -> f32 {
-    let order = i32(meta.y + 0.5);
-    var sum = meta.x;
+fn eval_mmr(mmr_meta: vec4<f32>, c: array<vec4<f32>, 6>, yuv: vec3<f32>) -> f32 {
+    let order = i32(mmr_meta.y + 0.5);
+    var sum = mmr_meta.x;
     var p = yuv;
     for (var o = 0; o < 3; o = o + 1) {
         if (o >= order) { break; }
@@ -310,6 +325,46 @@ impl DoviGpuUniforms {
             }
         }
 
+        Self { floats: f }
+    }
+
+    /// Build a diagnostic pass-through uniform buffer that skips Dolby Vision Profile 5
+    /// reshaping and IPTPQc2 conversion (treats input as standard BT.2020 YCbCr PQ).
+    /// Useful for visual A/B verification against un-reshaped Profile 5 playback.
+    pub fn raw_ycbcr_bypass(target: OutputTarget) -> Self {
+        let mut f = Vec::with_capacity(872);
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let push_mat3 = |out: &mut Vec<f32>, m: [[f64; 3]; 3]| {
+            for row in m {
+                out.push(row[0] as f32);
+                out.push(row[1] as f32);
+                out.push(row[2] as f32);
+                out.push(0.0);
+            }
+        };
+        push_mat3(&mut f, identity);
+        push_mat3(&mut f, identity);
+        push_mat3(&mut f, BT2020_TO_BT709);
+        f.extend_from_slice(&[0.0, 0.5, 0.5, 0.0]);
+        let (mode_id, peak_nits) = match target {
+            OutputTarget::SdrBt709 { peak_nits } => (0.0f32, peak_nits),
+            OutputTarget::Hdr10Bt2020 { peak_nits } => (1.0f32, peak_nits),
+            OutputTarget::LinearBt2020 => (2.0f32, 10_000.0),
+        };
+        let dst_max_pq = nits_to_pq(peak_nits);
+        f.extend_from_slice(&[
+            0.0,
+            nits_to_pq(1000.0) as f32,
+            dst_max_pq as f32,
+            peak_nits as f32,
+        ]);
+        f.extend_from_slice(&[mode_id, 1.0, 1.0, 1.0]);
+        for _ in 0..3 {
+            for i in 0..256 {
+                f.push(i as f32 / 255.0);
+            }
+        }
+        f.extend_from_slice(&[0.0; 56]);
         Self { floats: f }
     }
 

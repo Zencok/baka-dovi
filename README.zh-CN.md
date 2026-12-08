@@ -37,6 +37,13 @@ baka-dovi extract-rpu input.mp4 output.rpu.bin
 baka-dovi eval input.mp4 sdr
 baka-dovi eval input.mp4 hdr10
 
+# 探测本机 wgpu GPU 适配器与操作系统原生 HEVC 10-bit 硬解能力
+baka-dovi gpu-info
+
+# 端到端硬件 HEVC 10-bit 解码 + GPU WGSL 杜比视界渲染导出 PNG
+baka-dovi render input.mp4 frame80_sdr.png 80 sdr
+baka-dovi render input.mp4 frame80_raw.png 80 raw
+
 # 导出生产级 wgpu WGSL 杜比视界片段着色器
 baka-dovi shader-dump dovi_render.wgsl
 
@@ -68,7 +75,9 @@ MP4 输入既支持完整的本地文件，也支持带 fast-start `moov` 的分
 | --- | --- | --- | --- |
 | `baka-dovi-core` | RPU 比特流解析、CRC-32、Poly/MMR 重塑引擎、IPTPQc2/PQ/BT.2390 色彩变换、`DOVI_RENDER_WGSL` 与 std140 Uniform 打包 | 0 | `#![forbid(unsafe_code)]` |
 | `baka-dovi-container` | 纯 Rust MP4/fMP4 杜比视界解封装器（`dvh1`/`dvhe`/`hev1`/`hvc1`、`dvcC`/`dvvC`、`hvcC`、伴随音轨） | 仅 `baka-dovi-core` | `#![forbid(unsafe_code)]` |
-| `baka-dovi-cli` | 容器诊断、RPU 提取、着色器导出与性能压测命令行工具 | 仅 workspace 内部 | `#![forbid(unsafe_code)]` |
+| `baka-dovi-gpu` | 全平台 `wgpu`（DX12 / Metal / Vulkan）GPU P010 渲染器（原生 `R16Unorm+Rg16Unorm`，自动降级 `R16Float`） | `wgpu`, `pollster` | `#![forbid(unsafe_code)]` |
+| `baka-dovi-hwdec` | 全平台系统原生硬件 HEVC 10-bit P010 解码器（Windows Media Foundation D3D11VA、macOS VideoToolbox、Linux VA-API/GStreamer） | 仅系统原生 API | 隔离平台 FFI |
+| `baka-dovi-cli` | 容器诊断、RPU 提取、GPU/硬解探测、端到端硬解+GPU 出图渲染、着色器导出与性能压测命令行工具 | workspace | `#![forbid(unsafe_code)]` |
 
 ## Rust API
 
@@ -121,7 +130,7 @@ pub fn prepare_frame_uniforms(mp4_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::
 - **色彩与动态映射**：完整实现 Profile 5 `IPTPQc2` 解码（RPU `ycc_to_rgb` 逆 IPT + ST 2084 PQ EOTF + RPU 逆串扰矩阵 `rgb_to_lms` + BT.2020 Hunt-Pointer-Estevez `LMS -> RGB`）、Profile 8.1/7 BT.2020 YCbCr PQ 解码，以及基于逐帧 Level 1 亮度的 ITU-R BT.2390 Hermite 样条色调映射。
 - **零拷贝 GPU 着色器**：内置面向 10-bit P010（`R16Unorm` + `Rg16Unorm`）纹理的 `DOVI_RENDER_WGSL` 生产级着色器。
 
-**明确边界**：本仓库不负责 HEVC 视频切片解码（由操作系统原生硬件解码器 Windows Media Foundation / Direct3D 11-12、macOS VideoToolbox、Linux VA-API/Vulkan Video 负责），不对 Profile 7 FEL 双层增强纹理执行像素级叠加，也不应用杜比专有 L2/L8 创意微调（Creative Trim）曲线。
+**明确边界**：HEVC 视频切片解码由 `baka-dovi-hwdec` 调用操作系统原生硬件解码器完成（Windows Media Foundation D3D11VA、macOS VideoToolbox、Linux VA-API/GStreamer），不内置软件 HEVC 解码器；不对 Profile 7 FEL 双层增强纹理执行像素级叠加，也不应用杜比专有 L2/L8 创意微调（Creative Trim）曲线。
 
 ## 播放器集成
 
@@ -141,9 +150,10 @@ pub fn prepare_frame_uniforms(mp4_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::
 | 指标 | 实测结果 |
 | --- | --- |
 | 驻留帧 RPU 解析与 MPEG-2 CRC-32 校验通过率 | 97 / 97（100%） |
-| Profile 5 中性灰无彩偏误差（`|R - G|`、`|G - B|`） | `< 1e-4`（线性 BT.2020）、`< 1e-3`（SDR BT.709） |
-| 全链路 CPU 吞吐（RPU 解析 + CRC-32 + 3×256 LUT + 3,488B Uniform 打包） | **5.6 µs/帧**（单线程 **177,064 帧/秒**，`--release`） |
-| 第三方外部 Crate 依赖数 | **0** |
+| Profile 5 中性灰无彩偏误差（`|R - G|`、`|G - B|`） | `< 1e-4`（线性 BT.2020）、`< 1e-3`（SDR BT.709）、GPU vs CPU `< 0.015` |
+| CPU 元数据管线吞吐（RPU 解析 + CRC-32 + 3×256 LUT + 3,488B Uniform 打包） | **5.6 µs/帧**（单线程 **177,064 帧/秒**，`--release`） |
+| 端到端硬件解码 + GPU 渲染（RTX 4080 DX12 `R16Unorm+Rg16Unorm` + Windows D3D11VA P010） | **1920×1080 10-bit P010**，彻底消除 Profile 5 绿紫偏色 |
+| `baka-dovi-core` 与 `baka-dovi-container` 外部依赖数 | **0** |
 
 ## 开发
 

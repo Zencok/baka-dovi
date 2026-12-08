@@ -1,16 +1,19 @@
 [package]
 name = "baka-dovi-cli"
-description = "CLI for inspecting, extracting, benchmarking, and generating GPU shaders for Dolby Vision streams."
+description = "CLI for inspecting, extracting, hardware-decoding, GPU-rendering, and benchmarking Dolby Vision streams"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
-repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
 
 [[bin]]
 name = "baka-dovi"
 path = "src/main.rs"
 
 [dependencies]
-baka-dovi-core = { path = "../baka-dovi-core" }
 baka-dovi-container = { path = "../baka-dovi-container" }
+baka-dovi-core = { path = "../baka-dovi-core" }
+baka-dovi-gpu = { path = "../baka-dovi-gpu" }
+baka-dovi-hwdec = { path = "../baka-dovi-hwdec" }
+wgpu = "24"
